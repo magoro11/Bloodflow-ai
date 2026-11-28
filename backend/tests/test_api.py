@@ -1,16 +1,16 @@
 from app.services.backtesting import backtest_moving_average
-from app.models import BloodUnit, DemandHistory, Facility
+
 from app.services.forecasting import moving_average_forecast
-
+from app.models import AuditLog, BloodUnit, DemandHistory, Facility, TransferRequest, User
 from datetime import date, timedelta
-
+from sqlalchemy import select
 import pytest
 from fastapi.testclient import TestClient
 
 from app import database
 from app.database import Base
 from app.main import create_app
-from app.models import BloodUnit
+from app.core.security import hash_password
 from app.services.seed import seed_demo_data
 
 
@@ -31,6 +31,20 @@ def login(client: TestClient, email="manager@bloodflow.demo", password="DemoMana
     assert response.status_code == 200
     return response.json()["access_token"]
 
+def create_unassigned_user(email: str, role: str) -> str:
+    password = "TestPassword!2026"
+
+    with database.SessionLocal() as db:
+        user = User(
+            email=email,
+            password_hash=hash_password(password),
+            role=role,
+            facility_id=None,
+        )
+        db.add(user)
+        db.commit()
+
+    return password
 
 def test_login_rejects_bad_password_and_protects_network(client):
     bad_login = client.post("/api/auth/login", json={"email": "manager@bloodflow.demo", "password": "wrong"})
@@ -663,3 +677,662 @@ def test_backtest_endpoint_requires_authentication(client):
     )
 
     assert response.status_code == 401
+
+
+def test_facility_scoped_users_cannot_access_other_facilities(client):
+    manager_token = login(client)
+    manager_headers = {"Authorization": f"Bearer {manager_token}"}
+
+    profile = client.get("/api/auth/me", headers=manager_headers)
+    assert profile.status_code == 200
+
+    own_facility_id = profile.json()["facility_id"]
+    assert own_facility_id is not None
+
+    admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    all_facilities = client.get(
+        "/api/facilities",
+        headers=admin_headers,
+    ).json()
+
+    other_facility_id = next(
+        facility["id"]
+        for facility in all_facilities
+        if facility["id"] != own_facility_id
+    )
+
+    visible_facilities = client.get(
+        "/api/facilities",
+        headers=manager_headers,
+    )
+
+    assert visible_facilities.status_code == 200
+    assert len(visible_facilities.json()) == len(all_facilities)
+
+    visible_facility_ids = {
+        facility["id"] for facility in visible_facilities.json()
+    }
+    assert own_facility_id in visible_facility_ids
+    assert other_facility_id in visible_facility_ids
+
+    forbidden_inventory = client.get(
+        "/api/inventory/units",
+        headers=manager_headers,
+        params={"facility_id": other_facility_id},
+    )
+    assert forbidden_inventory.status_code == 403
+
+
+def test_authentication_rejects_tampered_and_malformed_tokens(client):
+    token = login(client)
+
+    tampered_token = token[:-1] + (
+        "A" if token[-1] != "A" else "B"
+    )
+
+    malformed_tokens = [
+        "not-a-jwt",
+        "header.payload.signature",
+        tampered_token,
+    ]
+
+    for invalid_token in malformed_tokens:
+        response = client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {invalid_token}"},
+        )
+        assert response.status_code == 401
+
+
+def test_authentication_rejects_tokens_with_modified_role(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    from app.core.config import JWT_SECRET
+
+    token = login(client)
+    header, payload, signature = token.split(".")
+
+    decoded_payload = json.loads(
+        base64.urlsafe_b64decode(
+            payload + "=" * (-len(payload) % 4)
+        )
+    )
+
+    decoded_payload["role"] = "network_administrator"
+
+    modified_payload = base64.urlsafe_b64encode(
+        json.dumps(
+            decoded_payload,
+            separators=(",", ":"),
+        ).encode()
+    ).rstrip(b"=").decode()
+
+    message = f"{header}.{modified_payload}".encode()
+
+    modified_signature = base64.urlsafe_b64encode(
+        hmac.new(
+            JWT_SECRET.encode(),
+            message,
+            hashlib.sha256,
+        ).digest()
+    ).rstrip(b"=").decode()
+
+    forged_token = (
+        f"{header}.{modified_payload}.{modified_signature}"
+    )
+
+    response = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {forged_token}"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_login_does_not_reveal_unknown_email(client):
+    unknown_email = client.post(
+        "/api/auth/login",
+        json={
+            "email": "unknown@example.com",
+            "password": "WrongPassword!123",
+        },
+    )
+
+    wrong_password = client.post(
+        "/api/auth/login",
+        json={
+            "email": "manager@bloodflow.demo",
+            "password": "WrongPassword!123",
+        },
+    )
+
+    assert unknown_email.status_code == 401
+    assert wrong_password.status_code == 401
+    assert unknown_email.json() == wrong_password.json()
+
+
+def test_jwt_rejects_wrong_algorithm(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    from app.core.config import JWT_SECRET
+
+    token = login(client)
+    header, payload, _ = token.split(".")
+
+    bad_header = base64.urlsafe_b64encode(
+        json.dumps(
+            {"alg": "none", "typ": "JWT"},
+            separators=(",", ":"),
+        ).encode()
+    ).rstrip(b"=").decode()
+
+    message = f"{bad_header}.{payload}".encode()
+    signature = base64.urlsafe_b64encode(
+        hmac.new(
+            JWT_SECRET.encode(),
+            message,
+            hashlib.sha256,
+        ).digest()
+    ).rstrip(b"=").decode()
+
+    response = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {bad_header}.{payload}.{signature}"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_jwt_rejects_missing_required_claims(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    from app.core.config import JWT_SECRET
+
+    token = login(client)
+    header, payload, _ = token.split(".")
+
+    decoded = json.loads(
+        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    )
+
+    decoded.pop("iat")
+
+    modified_payload = base64.urlsafe_b64encode(
+        json.dumps(decoded, separators=(",", ":")).encode()
+    ).rstrip(b"=").decode()
+
+    message = f"{header}.{modified_payload}".encode()
+    signature = base64.urlsafe_b64encode(
+        hmac.new(
+            JWT_SECRET.encode(),
+            message,
+            hashlib.sha256,
+        ).digest()
+    ).rstrip(b"=").decode()
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {header}.{modified_payload}.{signature}"
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_jwt_rejects_future_issue_time(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from app.core.config import JWT_SECRET
+
+    token = login(client)
+    header, payload, _ = token.split(".")
+
+    decoded = json.loads(
+        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    )
+
+    decoded["iat"] = int(time.time()) + 3600
+    decoded["exp"] = decoded["iat"] + 3600
+
+    modified_payload = base64.urlsafe_b64encode(
+        json.dumps(decoded, separators=(",", ":")).encode()
+    ).rstrip(b"=").decode()
+
+    message = f"{header}.{modified_payload}".encode()
+    signature = base64.urlsafe_b64encode(
+        hmac.new(
+            JWT_SECRET.encode(),
+            message,
+            hashlib.sha256,
+        ).digest()
+    ).rstrip(b"=").decode()
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {header}.{modified_payload}.{signature}"
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_jwt_rejects_expiration_before_issue_time(client):
+    import base64
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    from app.core.config import JWT_SECRET
+
+    token = login(client)
+    header, payload, _ = token.split(".")
+
+    decoded = json.loads(
+        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    )
+
+    decoded["iat"] = int(time.time())
+    decoded["exp"] = decoded["iat"] - 60
+
+    modified_payload = base64.urlsafe_b64encode(
+        json.dumps(decoded, separators=(",", ":")).encode()
+    ).rstrip(b"=").decode()
+
+    message = f"{header}.{modified_payload}".encode()
+    signature = base64.urlsafe_b64encode(
+        hmac.new(
+            JWT_SECRET.encode(),
+            message,
+            hashlib.sha256,
+        ).digest()
+    ).rstrip(b"=").decode()
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {header}.{modified_payload}.{signature}"
+        },
+    )
+
+    assert response.status_code == 401
+
+def test_unassigned_manager_cannot_list_inventory(client):
+    password = create_unassigned_user(
+        "unassigned.manager@example.com",
+        "blood_bank_manager",
+    )
+    token = login(
+        client,
+        "unassigned.manager@example.com",
+        password,
+    )
+
+    response = client.get(
+        "/api/inventory/units",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "User is not assigned to a facility"
+
+
+def test_unassigned_manager_cannot_view_inventory_summary(client):
+    password = create_unassigned_user(
+        "unassigned.summary@example.com",
+        "blood_bank_manager",
+    )
+    token = login(
+        client,
+        "unassigned.summary@example.com",
+        password,
+    )
+
+    response = client.get(
+        "/api/inventory/summary",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "User is not assigned to a facility"
+
+
+def test_unassigned_officer_cannot_register_inventory(client):
+    password = create_unassigned_user(
+        "unassigned.officer@example.com",
+        "hospital_inventory_officer",
+    )
+    token = login(
+        client,
+        "unassigned.officer@example.com",
+        password,
+    )
+
+    response = client.post(
+        "/api/inventory/units",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "facility_id": "some-facility",
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "collection_date": date.today().isoformat(),
+            "expiry_date": (date.today() + timedelta(days=14)).isoformat(),
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "User is not assigned to a facility"
+
+def test_unassigned_manager_cannot_list_transfers(client):
+    password = create_unassigned_user(
+        "unassigned.transfers@example.com",
+        "blood_bank_manager",
+    )
+    token = login(
+        client,
+        "unassigned.transfers@example.com",
+        password,
+    )
+
+    response = client.get(
+        "/api/transfers",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "User is not assigned to a facility"
+
+def test_unassigned_manager_cannot_recommend_transfer(client):
+    password = create_unassigned_user(
+        "unassigned.recommend@example.com",
+        "blood_bank_manager",
+    )
+    token = login(
+        client,
+        "unassigned.recommend@example.com",
+        password,
+    )
+
+    response = client.post(
+        "/api/transfers/recommend",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "destination_facility_id": "any-facility",
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == "User is not assigned to a facility"
+
+
+def test_manager_cannot_recommend_transfer_from_another_facility(client):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    facilities = client.get("/api/facilities", headers=headers).json()
+    other_facility_id = next(
+        facility["id"]
+        for facility in facilities
+        if facility["county"] == "Kisumu"
+    )
+
+    response = client.post(
+        "/api/transfers/recommend",
+        headers=headers,
+        json={
+            "source_facility_id": other_facility_id,
+            "destination_facility_id": next(
+                facility["id"]
+                for facility in facilities
+                if facility["county"] == "Nakuru"
+            ),
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_unrelated_manager_cannot_approve_transfer(client):
+    admin_token = login(
+        client,
+        "admin@bloodflow.demo",
+        "DemoAdmin!2026",
+    )
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    facilities = client.get("/api/facilities", headers=admin_headers).json()
+    nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=admin_headers,
+        json={
+            "source_facility_id": nairobi_id,
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+
+    with database.SessionLocal() as db:
+        nakuru = db.scalar(
+            select(Facility).where(Facility.county == "Nakuru")
+        )
+        password = "TestPassword!2026"
+        db.add(
+            User(
+                email="nakuru.manager@example.com",
+                password_hash=hash_password(password),
+                role="blood_bank_manager",
+                facility_id=nakuru.id,
+            )
+        )
+        db.commit()
+
+    manager_token = login(
+        client,
+        "nakuru.manager@example.com",
+        password,
+    )
+
+    response = client.post(
+        f"/api/transfers/{recommendation.json()['id']}/approve",
+        headers={"Authorization": f"Bearer {manager_token}"},
+    )
+
+    assert response.status_code == 403
+
+
+def test_transfer_visibility_is_limited_to_involved_facilities(client):
+    manager_token = login(client)
+    manager_headers = {"Authorization": f"Bearer {manager_token}"}
+
+    admin_token = login(
+        client,
+        "admin@bloodflow.demo",
+        "DemoAdmin!2026",
+    )
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    facilities = client.get("/api/facilities", headers=admin_headers).json()
+    nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=admin_headers,
+        json={
+            "source_facility_id": nairobi_id,
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 1,
+        },
+    )
+    assert recommendation.status_code == 201
+
+    manager_transfers = client.get(
+        "/api/transfers",
+        headers=manager_headers,
+    )
+    assert manager_transfers.status_code == 200
+    assert recommendation.json()["id"] in {
+        transfer["id"] for transfer in manager_transfers.json()
+    }
+
+    with database.SessionLocal() as db:
+        nakuru = db.scalar(
+            select(Facility).where(Facility.county == "Nakuru")
+        )
+        db.add(
+            User(
+                email="unrelated.manager@example.com",
+                password_hash=hash_password("TestPassword!2026"),
+                role="blood_bank_manager",
+                facility_id=nakuru.id,
+            )
+        )
+        db.commit()
+
+    unrelated_token = login(
+        client,
+        "unrelated.manager@example.com",
+        "TestPassword!2026",
+    )
+
+    unrelated_transfers = client.get(
+        "/api/transfers",
+        headers={"Authorization": f"Bearer {unrelated_token}"},
+    )
+    assert unrelated_transfers.status_code == 200
+    assert recommendation.json()["id"] not in {
+        transfer["id"] for transfer in unrelated_transfers.json()
+    }
+
+    all_transfers = client.get("/api/transfers", headers=admin_headers)
+    assert all_transfers.status_code == 200
+    assert recommendation.json()["id"] in {
+        transfer["id"] for transfer in all_transfers.json()
+    }
+
+
+def test_only_network_administrator_can_create_facilities(client):
+    manager_token = login(client)
+    manager_response = client.post(
+        "/api/facilities",
+        headers={"Authorization": f"Bearer {manager_token}"},
+        json={
+            "name": "Unauthorized Test Facility",
+            "county": "Nairobi",
+            "facility_type": "Hospital",
+            "latitude": -1.28,
+            "longitude": 36.82,
+        },
+    )
+    assert manager_response.status_code == 403
+
+    officer_token = login(
+        client,
+        "officer@bloodflow.demo",
+        "DemoOfficer!2026",
+    )
+    officer_response = client.post(
+        "/api/facilities",
+        headers={"Authorization": f"Bearer {officer_token}"},
+        json={
+            "name": "Officer Test Facility",
+            "county": "Nairobi",
+            "facility_type": "Hospital",
+            "latitude": -1.28,
+            "longitude": 36.82,
+        },
+    )
+    assert officer_response.status_code == 403
+
+    admin_token = login(
+        client,
+        "admin@bloodflow.demo",
+        "DemoAdmin!2026",
+    )
+    admin_response = client.post(
+        "/api/facilities",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={
+            "name": "Authorized Test Facility",
+            "county": "Nairobi",
+            "facility_type": "Hospital",
+            "latitude": -1.28,
+            "longitude": 36.82,
+        },
+    )
+    assert admin_response.status_code == 201
+
+
+def test_transfer_approval_and_completion_create_audit_logs(client):
+    manager_token = login(client)
+    headers = {"Authorization": f"Bearer {manager_token}"}
+
+    facilities = client.get("/api/facilities", headers=headers).json()
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=headers,
+        json={
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+    transfer_id = recommendation.json()["id"]
+
+    approved = client.post(
+        f"/api/transfers/{transfer_id}/approve",
+        headers=headers,
+    )
+    assert approved.status_code == 200
+
+    completed = client.post(
+        f"/api/transfers/{transfer_id}/complete",
+        headers=headers,
+    )
+    assert completed.status_code == 200
+
+    with database.SessionLocal() as db:
+        actions = {
+            log.action
+            for log in db.scalars(
+                select(AuditLog).where(AuditLog.entity_id == transfer_id)
+            )
+        }
+
+    assert "transfer_approved" in actions
+    assert "transfer_completed" in actions

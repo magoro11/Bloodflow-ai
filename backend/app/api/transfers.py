@@ -16,11 +16,19 @@ router = APIRouter(prefix="/api/transfers", tags=["transfers"])
 @router.get("", response_model=list[TransferOut])
 def list_transfers(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     query = select(TransferRequest).order_by(TransferRequest.created_at.desc())
-    if user.facility_id and user.role != "network_administrator":
+
+    if user.role != "network_administrator":
+        if not user.facility_id:
+            raise HTTPException(
+                status_code=403,
+                detail="User is not assigned to a facility",
+            )
+
         query = query.where(
             (TransferRequest.source_facility_id == user.facility_id)
             | (TransferRequest.destination_facility_id == user.facility_id)
         )
+
     return list(db.scalars(query))
 
 
@@ -30,6 +38,11 @@ def create_recommendation(
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("network_administrator", "blood_bank_manager", "hospital_inventory_officer")),
 ):
+    if user.role != "network_administrator" and not user.facility_id:
+          raise HTTPException(
+            status_code=403,
+            detail="User is not assigned to a facility",
+        )
     try:
         return recommend_transfer(
             db,

@@ -1,3 +1,4 @@
+import binascii
 import base64
 import hashlib
 import hmac
@@ -63,23 +64,91 @@ def get_current_user(
         detail="Valid bearer token required",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
     if credentials is None:
         raise unauthorized
+
     try:
-        header, payload, signature = credentials.credentials.split(".")
+        parts = credentials.credentials.split(".")
+        if len(parts) != 3:
+            raise unauthorized
+
+        header, payload, signature = parts
+
         message = f"{header}.{payload}".encode()
-        expected = _b64(hmac.new(JWT_SECRET.encode(), message, hashlib.sha256).digest())
+        expected = _b64(
+            hmac.new(
+                JWT_SECRET.encode(),
+                message,
+                hashlib.sha256,
+            ).digest()
+        )
+
         if not hmac.compare_digest(signature, expected):
             raise unauthorized
-        decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        if decoded.get("exp", 0) <= time.time():
+
+        def decode_segment(segment: str):
+            padded = segment + "=" * (-len(segment) % 4)
+            decoded = base64.b64decode(
+                padded,
+                altchars=b"-_",
+                validate=True,
+            )
+            return json.loads(decoded)
+
+        decoded_header = decode_segment(header)
+        decoded = decode_segment(payload)
+
+        if not isinstance(decoded_header, dict):
             raise unauthorized
-        user = db.get(User, decoded.get("sub"))
-        if user is None or user.role != decoded.get("role"):
+
+        if (
+            decoded_header.get("alg") != "HS256"
+            or decoded_header.get("typ") != "JWT"
+        ):
             raise unauthorized
+
+        if not isinstance(decoded, dict):
+            raise unauthorized
+
+        subject = decoded.get("sub")
+        role = decoded.get("role")
+        exp = decoded.get("exp")
+        issued_at = decoded.get("iat")
+
+        if (
+            not isinstance(subject, str)
+            or not subject
+            or not isinstance(role, str)
+            or not role
+            or isinstance(exp, bool)
+            or not isinstance(exp, int)
+            or isinstance(issued_at, bool)
+            or not isinstance(issued_at, int)
+        ):
+            raise unauthorized
+
+        now = int(time.time())
+
+        if exp <= now or issued_at > now or exp <= issued_at:
+            raise unauthorized
+
+        user = db.get(User, subject)
+
+        if user is None or user.role != role:
+            raise unauthorized
+
         return user
-    except (ValueError, TypeError, json.JSONDecodeError):
+
+    except (
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+        binascii.Error,
+        UnicodeDecodeError,
+    ):
         raise unauthorized
+
 
 
 def require_roles(*roles: str):

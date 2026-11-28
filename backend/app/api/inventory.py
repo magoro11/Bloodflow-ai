@@ -24,7 +24,9 @@ def list_units(
     user: User = Depends(require_roles(*ACCESS_ROLES)),
 ):
     query = select(BloodUnit).order_by(BloodUnit.expiry_date).limit(limit).offset(offset)
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer") and user.facility_id:
+    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
+        if not user.facility_id:
+            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
         if facility_id and facility_id != user.facility_id:
             raise HTTPException(status_code=403, detail="Cannot access another facility's inventory")
         facility_id = user.facility_id
@@ -43,8 +45,11 @@ def create_unit(
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("network_administrator", "blood_bank_manager", "hospital_inventory_officer")),
 ):
-    if user.facility_id and payload.facility_id != user.facility_id and user.role != "network_administrator":
-        raise HTTPException(status_code=403, detail="Cannot add inventory to another facility")
+    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
+        if not user.facility_id:
+            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
+        if payload.facility_id != user.facility_id:
+            raise HTTPException(status_code=403, detail="Cannot add inventory to another facility")
     if db.get(Facility, payload.facility_id) is None:
         raise HTTPException(status_code=404, detail="Facility not found")
     unit = BloodUnit(**payload.model_dump())
@@ -66,7 +71,9 @@ def inventory_summary(
         BloodUnit.expiry_date >= date.today(),
     )
     facility_query = select(func.count(Facility.id))
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer") and user.facility_id:
+    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
+        if not user.facility_id:
+            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
         query = query.where(BloodUnit.facility_id == user.facility_id)
         facility_query = facility_query.where(Facility.id == user.facility_id)
     return {
