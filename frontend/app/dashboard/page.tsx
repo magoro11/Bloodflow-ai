@@ -217,7 +217,7 @@ export default function DashboardPage() {
   );
   const userName = user?.email.split("@")[0].split(/[._-]/)[0] ?? "there";
   const greeting = new Date().getHours() < 12 ? "Good morning" : new Date().getHours() < 17 ? "Good afternoon" : "Good evening";
-  const canRecommend = user?.role === "blood_bank_manager" || user?.role === "network_administrator";
+  const canRecommend = ["blood_bank_manager", "network_administrator", "hospital_inventory_officer"].includes(user?.role ?? "");
   const today = new Date().toISOString().slice(0, 10);
   const inventoryCounts = useMemo(() => {
     const counts: Record<UnitStatus, number> = {
@@ -245,38 +245,6 @@ export default function DashboardPage() {
   const visibleInventory = filteredInventory.slice((inventoryPage - 1) * inventoryPageSize, inventoryPage * inventoryPageSize);
   const facilityNames = useMemo(() => new Map(allFacilities.map((facility) => [facility.id, facility.name])), [allFacilities]);
 
-  const recommendTransfer = useCallback(async () => {
-    const defaultSource = allFacilities.find((facility) => facility.county.toLowerCase() === "nairobi");
-    const sourceFacilityId = facilityId || user?.facility_id || defaultSource?.id;
-    const source = allFacilities.find((facility) => facility.id === sourceFacilityId);
-    const destinationCounty = source?.county.toLowerCase() === "kisumu" ? "nairobi" : "kisumu";
-    const destination = allFacilities.find(
-      (facility) => facility.id !== sourceFacilityId && facility.county.toLowerCase() === destinationCounty,
-    );
-    if (!sourceFacilityId || !destination) {
-      setError("A source and destination facility are required to create this recommendation.");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      await api<Transfer>("/api/transfers/recommend", {
-        method: "POST",
-        body: JSON.stringify({
-          ...(user?.role === "network_administrator" ? { source_facility_id: sourceFacilityId } : {}),
-          destination_facility_id: destination.id,
-          blood_group: "O+",
-          component: "red_blood_cells",
-          units: 3,
-        }),
-      });
-      setRefreshKey((value) => value + 1);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not create a recommendation.");
-    } finally {
-      setBusy(false);
-    }
-  }, [allFacilities, facilityId, user?.facility_id, user?.role]);
 
   async function approveTransfer(transferId: string) {
     setBusy(true);
@@ -507,7 +475,7 @@ export default function DashboardPage() {
           <Link className="quick-action-link" href="/inventory"><span className="quick-action-icon"><PackageCheck size={17} /></span><span><b>Review eligible stock</b><small>Open unit-level inventory</small></span><ArrowRight size={15} /></Link>
           <Link className="quick-action-link" href="/forecasts"><span className="quick-action-icon"><Activity size={17} /></span><span><b>Explore a forecast</b><small>Inspect demand history and baseline</small></span><ArrowRight size={15} /></Link>
           <Link className="quick-action-link" href="/alerts"><span className="quick-action-icon"><ShieldAlert size={17} /></span><span><b>Review shortage signals</b><small>See current network alerts</small></span><ArrowRight size={15} /></Link>
-          {canRecommend && <button className="quick-action-primary" disabled={busy || loading} onClick={() => void recommendTransfer()} type="button"><Plus size={16} />{busy ? "Working..." : "Create transfer recommendation"}</button>}
+          {canRecommend && <Link className="quick-action-primary" href="/transfers"><Plus size={16} />Create transfer recommendation</Link>}
         </article>
       </section>
 
