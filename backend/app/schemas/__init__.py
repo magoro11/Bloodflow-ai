@@ -85,6 +85,10 @@ class TransferRecommendIn(BaseModel):
     units: int = Field(gt=0, le=500)
 
 
+class TransferRejectIn(BaseModel):
+    reason: str = Field(min_length=5, max_length=450)
+
+
 class TransferOut(BaseModel):
     id: str
     source_facility_id: str

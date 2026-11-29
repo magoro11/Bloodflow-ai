@@ -1304,6 +1304,171 @@ def test_only_network_administrator_can_create_facilities(client):
     assert admin_response.status_code == 201
 
 
+def test_transfer_rejection_records_reason_and_preserves_inventory(client):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    facilities = client.get("/api/facilities", headers=headers).json()
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    with database.SessionLocal() as db:
+        before = [
+            (unit.id, unit.facility_id, unit.reservation_status, unit.transfer_id)
+            for unit in db.scalars(select(BloodUnit).order_by(BloodUnit.id))
+        ]
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=headers,
+        json={
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+    transfer_id = recommendation.json()["id"]
+
+    response = client.post(
+        f"/api/transfers/{transfer_id}/reject",
+        headers=headers,
+        json={"reason": "Destination no longer requires these units."},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "rejected"
+
+    with database.SessionLocal() as db:
+        after = [
+            (unit.id, unit.facility_id, unit.reservation_status, unit.transfer_id)
+            for unit in db.scalars(select(BloodUnit).order_by(BloodUnit.id))
+        ]
+        log = db.scalar(
+            select(AuditLog).where(
+                AuditLog.entity_id == transfer_id,
+                AuditLog.action == "transfer_rejected",
+            )
+        )
+
+    assert after == before
+    assert log is not None
+    assert "Destination no longer requires these units." in log.details
+
+
+@pytest.mark.parametrize("reason", ["", "no", "     "])
+def test_transfer_rejection_requires_a_valid_reason(client, reason):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    facilities = client.get("/api/facilities", headers=headers).json()
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=headers,
+        json={
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+
+    response = client.post(
+        f"/api/transfers/{recommendation.json()['id']}/reject",
+        headers=headers,
+        json={"reason": reason},
+    )
+
+    assert response.status_code == 422
+
+
+def test_approved_transfer_cannot_be_rejected(client):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    facilities = client.get("/api/facilities", headers=headers).json()
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=headers,
+        json={
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+    transfer_id = recommendation.json()["id"]
+
+    approved = client.post(
+        f"/api/transfers/{transfer_id}/approve",
+        headers=headers,
+    )
+    assert approved.status_code == 200
+
+    rejected = client.post(
+        f"/api/transfers/{transfer_id}/reject",
+        headers=headers,
+        json={"reason": "This approval should not be reversible."},
+    )
+
+    assert rejected.status_code == 409
+
+
+def test_unrelated_manager_cannot_reject_transfer(client):
+    admin_token = login(
+        client,
+        "admin@bloodflow.demo",
+        "DemoAdmin!2026",
+    )
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    facilities = client.get("/api/facilities", headers=admin_headers).json()
+    nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
+    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+
+    recommendation = client.post(
+        "/api/transfers/recommend",
+        headers=admin_headers,
+        json={
+            "source_facility_id": nairobi_id,
+            "destination_facility_id": kisumu_id,
+            "blood_group": "O+",
+            "component": "red_blood_cells",
+            "units": 2,
+        },
+    )
+    assert recommendation.status_code == 201
+
+    with database.SessionLocal() as db:
+        nakuru = db.scalar(select(Facility).where(Facility.county == "Nakuru"))
+        password = "TestPassword!2026"
+        db.add(
+            User(
+                email="nakuru.reject.manager@example.com",
+                password_hash=hash_password(password),
+                role="blood_bank_manager",
+                facility_id=nakuru.id,
+            )
+        )
+        db.commit()
+
+    manager_token = login(
+        client,
+        "nakuru.reject.manager@example.com",
+        password,
+    )
+
+    response = client.post(
+        f"/api/transfers/{recommendation.json()['id']}/reject",
+        headers={"Authorization": f"Bearer {manager_token}"},
+        json={"reason": "Unrelated facility review."},
+    )
+
+    assert response.status_code == 403
+
+
 def test_transfer_approval_and_completion_create_audit_logs(client):
     manager_token = login(client)
     headers = {"Authorization": f"Bearer {manager_token}"}

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.security import get_current_user, require_roles
 from app.database import get_db
 from app.models import AuditLog, BloodUnit, TransferRequest, User
-from app.schemas import TransferOut, TransferRecommendIn
+from app.schemas import TransferOut, TransferRecommendIn, TransferRejectIn
 from app.services.transfers import approve_transfer, recommend_transfer
 
 router = APIRouter(prefix="/api/transfers", tags=["transfers"])
@@ -76,6 +76,50 @@ def approve(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/{transfer_id}/reject", response_model=TransferOut)
+def reject(
+    transfer_id: str,
+    payload: TransferRejectIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles("network_administrator", "blood_bank_manager")),
+):
+    transfer = db.scalar(
+        select(TransferRequest).where(TransferRequest.id == transfer_id).with_for_update()
+    )
+    if transfer is None:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    if transfer.status != "recommended":
+        raise HTTPException(status_code=409, detail="Only recommended transfers can be rejected")
+    if user.role == "blood_bank_manager" and user.facility_id not in (
+        transfer.source_facility_id,
+        transfer.destination_facility_id,
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Manager must belong to the source or destination facility",
+        )
+
+    reason = payload.reason.strip()
+    if len(reason) < 5:
+        raise HTTPException(
+            status_code=422,
+            detail="Rejection reason must contain at least 5 non-whitespace characters",
+        )
+
+    transfer.status = "rejected"
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="transfer_rejected",
+            entity_id=transfer.id,
+            details=f"Rejection reason: {reason}",
+        )
+    )
+    db.commit()
+    db.refresh(transfer)
+    return transfer
 
 
 @router.post("/{transfer_id}/complete", response_model=TransferOut)

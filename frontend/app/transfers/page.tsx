@@ -230,6 +230,43 @@ export default function TransfersPage() {
     }
   }
 
+  async function rejectTransfer(transfer: Transfer) {
+    const enteredReason = window.prompt(
+      "Enter the reason for rejecting this transfer (5 to 450 characters):",
+    );
+
+    if (enteredReason === null) return;
+
+    const reason = enteredReason.trim();
+
+    if (reason.length < 5 || reason.length > 450) {
+      setError("Rejection reason must contain 5 to 450 non-whitespace characters.");
+      return;
+    }
+
+    if (!window.confirm("Reject this transfer recommendation?")) return;
+
+    setBusyTransferId(transfer.id);
+    setError("");
+    setFormMessage("");
+
+    try {
+      await api<Transfer>(`/api/transfers/${transfer.id}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+
+      setFormMessage("Transfer rejected. The reason has been recorded in the audit log.");
+      await loadData();
+    } catch (reason) {
+      setError(
+        reason instanceof Error ? reason.message : "Could not reject this transfer.",
+      );
+    } finally {
+      setBusyTransferId("");
+    }
+  }
+
   return (
     <AppShell
       activeHref="/transfers"
@@ -437,6 +474,16 @@ export default function TransfersPage() {
                             type="button"
                           >
                             {busyTransferId === transfer.id ? "Working..." : "Approve"}
+                          </button>
+                        )}
+                        {canManage && transfer.status === "recommended" && (
+                          <button
+                            className="button"
+                            disabled={busyTransferId === transfer.id}
+                            onClick={() => void rejectTransfer(transfer)}
+                            type="button"
+                          >
+                            Reject
                           </button>
                         )}
                         {canManage && transfer.status === "approved" && (
