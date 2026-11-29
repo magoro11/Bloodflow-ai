@@ -114,6 +114,14 @@ def approve_transfer(db: Session, transfer: TransferRequest, user: User) -> Tran
     for unit in available[: transfer.units]:
         unit.reservation_status = "reserved"
         unit.transfer_id = transfer.id
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                action="unit_reserved_for_transfer",
+                entity_id=unit.id,
+                details=f"Reserved for transfer {transfer.id}; human approval recorded",
+            )
+        )
     transfer.status = "approved"
     transfer.approved_by = user.id
     db.add(

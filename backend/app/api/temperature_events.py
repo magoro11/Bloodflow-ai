@@ -54,6 +54,18 @@ def report_event(
             .with_for_update()
         )
         for reserved_unit in reserved_units:
+            if reserved_unit.id != unit.id:
+                db.add(
+                    AuditLog(
+                        user_id=user.id,
+                        action="unit_transfer_reservation_released",
+                        entity_id=reserved_unit.id,
+                        details=(
+                            f"Reservation released because transfer {transfer.id} "
+                            f"was blocked by a cold-chain breach on unit {unit.id}"
+                        ),
+                    )
+                )
             reserved_unit.reservation_status = "available"
             reserved_unit.transfer_id = None
         db.add(

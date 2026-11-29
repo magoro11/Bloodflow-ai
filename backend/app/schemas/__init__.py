@@ -77,6 +77,17 @@ class UnitOut(UnitIn):
     model_config = ConfigDict(from_attributes=True)
 
 
+class UnitHistoryEvent(BaseModel):
+    event_type: Literal["audit", "temperature"]
+    action: str
+    timestamp: datetime
+    actor_email: str | None = None
+    actor_role: Role | None = None
+    details: str
+    status: str | None = None
+    temperature_c: float | None = None
+
+
 class TransferRecommendIn(BaseModel):
     source_facility_id: str | None = None
     destination_facility_id: str

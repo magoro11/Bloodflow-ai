@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from app.core.security import require_roles
 from app.database import get_db
-from app.models import BloodUnit, Facility, User
-from app.schemas import BloodGroup, Component, UnitIn, UnitOut
+from app.models import AuditLog, BloodUnit, Facility, TemperatureEvent, User
+from app.schemas import BloodGroup, Component, UnitHistoryEvent, UnitIn, UnitOut
 
 router = APIRouter(prefix="/api/inventory", tags=["inventory"])
 ACCESS_ROLES = ("network_administrator", "blood_bank_manager", "hospital_inventory_officer", "read_only_analyst")
@@ -54,9 +54,85 @@ def create_unit(
         raise HTTPException(status_code=404, detail="Facility not found")
     unit = BloodUnit(**payload.model_dump())
     db.add(unit)
+    db.flush()
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="unit_registered",
+            entity_id=unit.id,
+            details=(
+                f"Unit registered at facility {unit.facility_id}; "
+                f"screening={unit.screening_status}, "
+                f"reservation={unit.reservation_status}, "
+                f"cold_chain={unit.cold_chain_status}"
+            ),
+        )
+    )
     db.commit()
     db.refresh(unit)
     return unit
+
+
+@router.get("/units/{unit_id}/history", response_model=list[UnitHistoryEvent])
+def unit_history(
+    unit_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_roles(*ACCESS_ROLES)),
+):
+    unit = db.get(BloodUnit, unit_id)
+    if unit is None:
+        raise HTTPException(status_code=404, detail="Inventory unit not found")
+
+    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
+        if not user.facility_id:
+            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
+        if unit.facility_id != user.facility_id:
+            raise HTTPException(status_code=403, detail="Cannot access another facility's unit history")
+
+    events = []
+
+    audit_rows = db.execute(
+        select(AuditLog, User)
+        .outerjoin(User, AuditLog.user_id == User.id)
+        .where(AuditLog.entity_id == unit.id)
+        .order_by(AuditLog.created_at)
+    ).all()
+
+    for audit, actor in audit_rows:
+        events.append(
+            UnitHistoryEvent(
+                event_type="audit",
+                action=audit.action,
+                timestamp=audit.created_at,
+                actor_email=actor.email if actor else None,
+                actor_role=actor.role if actor else None,
+                details=audit.details,
+            )
+        )
+
+    temperature_rows = db.execute(
+        select(TemperatureEvent, User)
+        .outerjoin(User, TemperatureEvent.recorded_by == User.id)
+        .where(TemperatureEvent.unit_id == unit.id)
+        .order_by(TemperatureEvent.recorded_at)
+    ).all()
+
+    for temperature, actor in temperature_rows:
+        events.append(
+            UnitHistoryEvent(
+                event_type="temperature",
+                action="cold_chain_event",
+                timestamp=temperature.recorded_at,
+                actor_email=actor.email if actor else None,
+                actor_role=actor.role if actor else None,
+                details=temperature.notes,
+                status=temperature.status,
+                temperature_c=temperature.temperature_c,
+            )
+        )
+
+    events.sort(key=lambda event: event.timestamp)
+    return events
 
 
 @router.get("/summary")

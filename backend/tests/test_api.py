@@ -158,8 +158,16 @@ def test_transfer_requires_authorized_human_approval_and_reserves_units(client):
     approved = client.post(f"/api/transfers/{transfer['id']}/approve", headers=headers)
     assert approved.status_code == 200
     assert approved.json()["status"] == "approved"
+    reserved_units = client.get(
+        "/api/inventory/units",
+        headers=headers,
+        params={"blood_group": "O+", "component": "red_blood_cells", "limit": 100},
+    ).json()
+
     completed = client.post(f"/api/transfers/{transfer['id']}/complete", headers=headers)
     assert completed.status_code == 200
+
+
     assert completed.json()["status"] == "completed"
     assert client.get("/api/analytics/network", headers=headers).json()["eligible_units"] > 0
 
@@ -285,6 +293,17 @@ def test_cold_chain_breach_blocks_approved_transfer_and_releases_other_reservati
         params={"blood_group": "O+", "component": "red_blood_cells", "limit": 100},
     ).json()
     reserved_unit = next(unit for unit in reserved if unit["transfer_id"] == recommendation["id"])
+    other_reserved_unit = next(unit for unit in reserved if unit["id"] != reserved_unit["id"])
+
+    reservation_history = client.get(
+        f"/api/inventory/units/{reserved_unit['id']}/history",
+        headers=headers,
+    )
+    assert reservation_history.status_code == 200
+    assert any(
+        event["action"] == "unit_reserved_for_transfer"
+        for event in reservation_history.json()
+    )
     breach = client.post(
         "/api/temperature-events",
         headers=headers,
@@ -299,6 +318,16 @@ def test_cold_chain_breach_blocks_approved_transfer_and_releases_other_reservati
         params={"blood_group": "O+", "component": "red_blood_cells", "limit": 100},
     ).json()
     assert sum(unit["reservation_status"] == "reserved" and unit["transfer_id"] == recommendation["id"] for unit in refreshed) == 0
+
+    released_history = client.get(
+        f"/api/inventory/units/{other_reserved_unit['id']}/history",
+        headers=headers,
+    )
+    assert released_history.status_code == 200
+    assert any(
+        event["action"] == "unit_transfer_reservation_released"
+        for event in released_history.json()
+    )
 
 
 def test_temperature_breach_quarantines_unit_and_requires_human_review(client):
@@ -1495,11 +1524,36 @@ def test_transfer_approval_and_completion_create_audit_logs(client):
     )
     assert approved.status_code == 200
 
+    reserved_units = client.get(
+        "/api/inventory/units",
+        headers=headers,
+        params={"blood_group": "O+", "component": "red_blood_cells", "limit": 100},
+    ).json()
+    completed_unit_ids = [
+        unit["id"] for unit in reserved_units
+        if unit["transfer_id"] == transfer_id
+    ]
+    assert len(completed_unit_ids) == 2
+
     completed = client.post(
         f"/api/transfers/{transfer_id}/complete",
         headers=headers,
     )
     assert completed.status_code == 200
+
+    admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    for unit_id in completed_unit_ids:
+        history = client.get(
+            f"/api/inventory/units/{unit_id}/history",
+            headers=admin_headers,
+        )
+        assert history.status_code == 200
+        assert any(
+            event["action"] == "unit_transfer_completed"
+            for event in history.json()
+        )
 
     with database.SessionLocal() as db:
         actions = {
@@ -1511,3 +1565,101 @@ def test_transfer_approval_and_completion_create_audit_logs(client):
 
     assert "transfer_approved" in actions
     assert "transfer_completed" in actions
+
+def test_new_inventory_unit_has_registration_history(client):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    facilities = client.get("/api/facilities", headers=headers).json()
+    facility_id = next(item["id"] for item in facilities if item["county"] == "Nairobi")
+
+    payload = {
+        "facility_id": facility_id,
+        "blood_group": "A+",
+        "component": "platelets",
+        "collection_date": date.today().isoformat(),
+        "expiry_date": (date.today() + timedelta(days=5)).isoformat(),
+        "cold_chain_status": "normal",
+    }
+    created = client.post("/api/inventory/units", json=payload, headers=headers)
+    assert created.status_code == 201
+
+    history = client.get(
+        f"/api/inventory/units/{created.json()['id']}/history",
+        headers=headers,
+    )
+    assert history.status_code == 200
+    events = history.json()
+    registration = next(event for event in events if event["action"] == "unit_registered")
+
+    assert registration["event_type"] == "audit"
+    assert registration["actor_email"] == "manager@bloodflow.demo"
+    assert registration["actor_role"] == "blood_bank_manager"
+    assert "Unit registered" in registration["details"]
+
+
+def test_unit_history_includes_cold_chain_audit_and_temperature_event(client):
+    token = login(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    units = client.get(
+        "/api/inventory/units",
+        headers=headers,
+        params={"blood_group": "O+", "component": "red_blood_cells", "limit": 1},
+    ).json()
+    unit = units[0]
+
+    breach = client.post(
+        "/api/temperature-events",
+        headers=headers,
+        json={
+            "unit_id": unit["id"],
+            "temperature_c": 9.0,
+            "notes": "Simulated traceability test excursion",
+        },
+    )
+    assert breach.status_code == 201
+
+    response = client.get(
+        f"/api/inventory/units/{unit['id']}/history",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    events = response.json()
+
+    audit = next(event for event in events if event["action"] == "cold_chain_breach_reported")
+    temperature = next(event for event in events if event["event_type"] == "temperature")
+
+    assert audit["actor_email"] == "manager@bloodflow.demo"
+    assert temperature["temperature_c"] == 9.0
+    assert temperature["status"] == "quarantined_review_required"
+    assert temperature["details"] == "Simulated traceability test excursion"
+    assert temperature["actor_email"] == "manager@bloodflow.demo"
+
+
+def test_unit_history_enforces_facility_scope_and_returns_404_for_unknown_unit(client):
+    manager_token = login(client)
+    manager_headers = {"Authorization": f"Bearer {manager_token}"}
+
+    admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    facilities = client.get("/api/facilities", headers=admin_headers).json()
+    kisumu_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    kisumu_units = client.get(
+        "/api/inventory/units",
+        headers=admin_headers,
+        params={"facility_id": kisumu_id, "limit": 1},
+    )
+    assert kisumu_units.status_code == 200
+    foreign_unit = kisumu_units.json()[0]
+
+    denied = client.get(
+        f"/api/inventory/units/{foreign_unit['id']}/history",
+        headers=manager_headers,
+    )
+    assert denied.status_code == 403
+
+    missing = client.get(
+        "/api/inventory/units/not-a-real-unit/history",
+        headers=manager_headers,
+    )
+    assert missing.status_code == 404

@@ -36,6 +36,17 @@ type User = {
   facility_id: string | null;
 };
 
+type UnitHistoryEvent = {
+  event_type: "audit" | "temperature";
+  action: string;
+  timestamp: string;
+  actor_email: string | null;
+  actor_role: string | null;
+  details: string;
+  status: string | null;
+  temperature_c: number | null;
+};
+
 type FilterStatus = "all" | "eligible" | "expiring" | "reserved" | "quarantined" | "expired";
 
 const groups = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
@@ -94,6 +105,10 @@ export default function InventoryPage() {
   const [analytics, setAnalytics] = useState<AnalyticsWorkspace | null>(null);
   const [chartsRefreshKey, setChartsRefreshKey] = useState(0);
   const [showForm, setShowForm] = useState(false);
+  const [historyUnit, setHistoryUnit] = useState<InventoryUnit | null>(null);
+  const [historyEvents, setHistoryEvents] = useState<UnitHistoryEvent[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [facilityFilter, setFacilityFilter] = useState("");
@@ -217,6 +232,26 @@ export default function InventoryPage() {
     setPage(1);
   }
 
+  async function openUnitHistory(unit: InventoryUnit) {
+    setHistoryUnit(unit);
+    setHistoryEvents([]);
+    setHistoryError("");
+    setHistoryLoading(true);
+
+    try {
+      const events = await api<UnitHistoryEvent[]>(
+        `/api/inventory/units/${encodeURIComponent(unit.id)}/history`,
+      );
+      setHistoryEvents(events);
+    } catch (reason) {
+      setHistoryError(
+        reason instanceof Error ? reason.message : "Could not load unit history.",
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
   async function registerUnit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
@@ -321,7 +356,18 @@ export default function InventoryPage() {
                 {loading && <tr><td className="inventory-empty" colSpan={8}><span className="button-spinner" /> Loading inventory records...</td></tr>}
                 {!loading && visibleUnits.map((unit) => (
                   <tr key={unit.id}>
-                    <td><span className="group-badge">{unit.blood_group}</span><span className="product-name">{formatComponent(unit.component)}</span><small className="unit-reference">{unit.id.slice(0, 8).toUpperCase()}</small></td>
+                    <td>
+                      <span className="group-badge">{unit.blood_group}</span>
+                      <span className="product-name">{formatComponent(unit.component)}</span>
+                      <small className="unit-reference">{unit.id.slice(0, 8).toUpperCase()}</small>
+                      <button
+                        className="button history-open-button"
+                        onClick={() => void openUnitHistory(unit)}
+                        type="button"
+                      >
+                        View history
+                      </button>
+                    </td>
                     <td><strong className="facility-cell">{facilityNames.get(unit.facility_id) ?? "Unknown facility"}</strong></td>
                     <td>{formatDate(unit.collection_date)}</td>
                     <td><span className={daysUntil(unit.expiry_date) <= 7 ? "date-warning" : ""}>{formatDate(unit.expiry_date)}</span>{daysUntil(unit.expiry_date) <= 7 && daysUntil(unit.expiry_date) >= 0 && <small className="expiry-note">{daysUntil(unit.expiry_date) === 0 ? "Expires today" : `${daysUntil(unit.expiry_date)} days left`}</small>}</td>
@@ -362,6 +408,107 @@ export default function InventoryPage() {
           </section>
         </div>
       )}
+      {historyUnit && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setHistoryUnit(null);
+          }}
+        >
+          <section
+            aria-labelledby="history-title"
+            aria-modal="true"
+            className="unit-modal history-modal"
+            role="dialog"
+          >
+            <div className="modal-heading">
+              <div>
+                <div className="eyebrow">UNIT TRACEABILITY</div>
+                <h2 id="history-title">Blood unit history</h2>
+                <p>
+                  {historyUnit.blood_group} ? {formatComponent(historyUnit.component)}
+                  {" ? "}Unit {historyUnit.id.slice(0, 8).toUpperCase()}
+                </p>
+              </div>
+              <button
+                aria-label="Close history"
+                className="modal-close"
+                onClick={() => setHistoryUnit(null)}
+                type="button"
+              >
+                ?
+              </button>
+            </div>
+
+            <div className="history-current-state">
+              <span><strong>Screening</strong><StatusTag value={historyUnit.screening_status} /></span>
+              <span><strong>Cold chain</strong><StatusTag value={historyUnit.cold_chain_status} /></span>
+              <span><strong>Reservation</strong><StatusTag value={historyUnit.reservation_status} /></span>
+            </div>
+
+            <div className="history-data-notice">
+              History reflects events recorded by this system. Older seeded records may not have a complete event trail.
+            </div>
+
+            {historyLoading && (
+              <div className="history-state" role="status">
+                <span className="button-spinner" /> Loading unit history...
+              </div>
+            )}
+
+            {historyError && (
+              <div className="inventory-error" role="alert">{historyError}</div>
+            )}
+
+            {!historyLoading && !historyError && historyEvents.length === 0 && (
+              <div className="history-state">
+                No traceability events have been recorded for this unit.
+              </div>
+            )}
+
+            {!historyLoading && !historyError && historyEvents.length > 0 && (
+              <ol className="history-timeline">
+                {historyEvents.map((event, index) => (
+                  <li className="history-event" key={`${event.event_type}-${event.timestamp}-${index}`}>
+                    <span className={`history-event-marker ${event.event_type}`} />
+                    <div className="history-event-content">
+                      <div className="history-event-heading">
+                        <strong>
+                          {event.action.replaceAll("_", " ")}
+                        </strong>
+                        <time dateTime={event.timestamp}>
+                          {new Intl.DateTimeFormat("en", {
+                            dateStyle: "medium",
+                            timeStyle: "short",
+                          }).format(new Date(event.timestamp))}
+                        </time>
+                      </div>
+                      <p>{event.details || "No additional details recorded."}</p>
+                      {event.temperature_c !== null && (
+                        <div className="history-event-meta">
+                          Temperature: <strong>{event.temperature_c} ?C</strong>
+                        </div>
+                      )}
+                      {event.status && (
+                        <div className="history-event-meta">
+                          Status: <strong>{event.status.replaceAll("_", " ")}</strong>
+                        </div>
+                      )}
+                      <div className="history-event-actor">
+                        {event.actor_email ?? "System / actor not recorded"}
+                        {event.actor_role ? ` ? ${event.actor_role.replaceAll("_", " ")}` : ""}
+                        {" ? "}
+                        {event.event_type === "temperature" ? "Cold-chain record" : "Audit record"}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </section>
+        </div>
+      )}
+
       </div>
     </AppShell>
   );

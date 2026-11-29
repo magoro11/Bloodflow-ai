@@ -163,6 +163,14 @@ def complete(
         transfer.status = "blocked"
         for unit in reserved:
             if unit.reservation_status == "reserved":
+                db.add(
+                    AuditLog(
+                        user_id=user.id,
+                        action="unit_transfer_reservation_released",
+                        entity_id=unit.id,
+                        details=f"Reservation released because transfer {transfer.id} was blocked before completion",
+                    )
+                )
                 unit.reservation_status = "available"
                 unit.transfer_id = None
         db.add(
@@ -176,6 +184,17 @@ def complete(
         db.commit()
         raise HTTPException(status_code=409, detail="Transfer blocked because a reserved unit is no longer eligible")
     for unit in reserved:
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                action="unit_transfer_completed",
+                entity_id=unit.id,
+                details=(
+                    f"Transfer {transfer.id} completed; moved from "
+                    f"{transfer.source_facility_id} to {transfer.destination_facility_id}"
+                ),
+            )
+        )
         unit.facility_id = transfer.destination_facility_id
         unit.reservation_status = "available"
         unit.transfer_id = None
