@@ -25,7 +25,7 @@ function responseMessage(body: unknown, fallback: string): string {
 export default function LoginPage() {
   const router = useRouter();
   const [mode, setMode] = useState<AuthMode>("login");
-  const [email, setEmail] = useState("manager@bloodflow.demo");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -81,17 +81,9 @@ export default function LoginPage() {
     }
   }
 
-  function useDemoAccount() {
-    setEmail("manager@bloodflow.demo");
-    setPassword("DemoManager!2026");
-    setError("");
-    setNotice("");
-  }
-
   function toggleMode() {
     const nextMode = mode === "login" ? "register" : "login";
     setMode(nextMode);
-    if (email === "manager@bloodflow.demo") setEmail("");
     setPassword("");
     setConfirmPassword("");
     setError("");
@@ -198,17 +190,6 @@ export default function LoginPage() {
                 : <>{mode === "login" ? "Sign in" : "Create account"} <span aria-hidden="true">→</span></>}
             </button>
 
-            {mode === "login" && (
-              <>
-                <div className="login-divider"><span>OR</span></div>
-                <button className="demo-login" onClick={useDemoAccount} type="button">
-                  <span className="demo-avatar">BM</span>
-                  <span><strong>Use the demo manager account</strong><small>Pre-fill local demo credentials</small></span>
-                  <span aria-hidden="true" className="demo-arrow">→</span>
-                </button>
-                <p className="login-demo-note">Demo password: <code>DemoManager!2026</code></p>
-              </>
-            )}
             <p className="login-safety">All facilities and inventory shown in this demo are simulated. This tool does not make clinical or compatibility decisions.</p>
           </form>
           <div className="login-panel-footer">
