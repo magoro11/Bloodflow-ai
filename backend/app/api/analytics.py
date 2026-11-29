@@ -9,6 +9,7 @@ from app.core.security import get_current_user
 from app.database import get_db
 from app.models import BloodUnit, DemandHistory, Facility, TransferRequest, User
 from app.schemas import BloodGroup, Component
+from app.services.backtesting import backtest_moving_average
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 
@@ -348,6 +349,32 @@ def analytics_workspace(
         for offset in range(1, horizon_days + 1)
     ] if has_demand_history else []
 
+    forecast_quality = {
+        "mae": None,
+        "rmse": None,
+        "wape": None,
+        "available": False,
+        "reason": "Select one facility, one blood group, and one component to evaluate forecast accuracy.",
+        "evaluation_count": 0,
+        "evaluation_days": 30,
+        "horizon_days": horizon_days,
+        "model": "trailing_28_day_daily_average",
+        "skipped_incomplete_windows": 0,
+        "skipped_insufficient_history": 0,
+        "synthetic_data": None,
+    }
+
+    if facility_id and blood_group and component and len(facility_ids) == 1:
+        forecast_quality = backtest_moving_average(
+            db=db,
+            facility_id=facility_ids[0],
+            blood_group=blood_group,
+            component=component,
+            horizon_days=horizon_days,
+            evaluation_days=30,
+        )
+        forecast_quality["evaluation_days"] = 30
+        forecast_quality["horizon_days"] = horizon_days
     return {
         "filters": {
             "date_from": start_date.isoformat(),
@@ -376,13 +403,7 @@ def analytics_workspace(
         "forecast_interval_method": (
             "Historical daily standard deviation around the moving average; descriptive variability band, not a model confidence interval."
         ),
-        "forecast_quality": {
-            "mae": None,
-            "rmse": None,
-            "wape": None,
-            "available": False,
-            "reason": "The system does not store past predictions, so forecast accuracy cannot be measured.",
-        },
+        "forecast_quality": forecast_quality,
         "supply_demand_series": supply_demand,
         "blood_group_distribution": [
             {"blood_group": group, "eligible_units": blood_group_counts[group]}

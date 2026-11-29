@@ -198,13 +198,31 @@ export default function AnalyticsPage() {
           {loading ? <ChartLoading /> : workspace ? <DemandForecastChart data={workspace.forecast_series} /> : <ChartEmpty />}
           {workspace && <div className="chart-footnote">{workspace.forecast_interval_method}</div>}
         </ChartCard>
-        <ChartCard subtitle="Evaluation requires stored predictions compared against later observed demand." title="Forecast accuracy">
+        <ChartCard subtitle="Rolling-origin backtest over a 30-day historical evaluation window." title="Forecast accuracy">
           <div className="accuracy-metrics">
             <AccuracyMetric label="MAE" value={workspace?.forecast_quality.mae} />
             <AccuracyMetric label="RMSE" value={workspace?.forecast_quality.rmse} />
             <AccuracyMetric label="WAPE" value={workspace?.forecast_quality.wape} suffix="%" />
           </div>
-          <div className="analytics-limitation"><Info size={15} /><span>{workspace?.forecast_quality.reason ?? "Loading forecast evaluation status."}</span></div>
+          {workspace?.forecast_quality.available ? (
+            <div className="analytics-limitation">
+              <Info size={15} />
+              <span>
+                {workspace.forecast_quality.evaluation_count} valid evaluation windows across {workspace.forecast_quality.evaluation_days} historical days, using a {workspace.forecast_quality.horizon_days}-day forecast horizon.
+              </span>
+            </div>
+          ) : (
+            <div className="analytics-limitation">
+              <Info size={15} />
+              <span>{workspace?.forecast_quality.reason ?? "Loading forecast evaluation status."}</span>
+            </div>
+          )}
+          {workspace?.forecast_quality.available && (
+            <div className="chart-footnote">
+              Model: {workspace.forecast_quality.model.replaceAll("_", " ")}.
+              {workspace.forecast_quality.synthetic_data === true && " Evaluation uses synthetic data; results are illustrative, not clinical validation."}
+            </div>
+          )}
         </ChartCard>
         <ChartCard subtitle="Current eligible units against cumulative baseline demand" title="Network supply vs. demand">
           {loading ? <ChartLoading /> : workspace ? <SupplyDemandChart data={workspace.supply_demand_series} /> : <ChartEmpty />}

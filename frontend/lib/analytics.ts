@@ -45,7 +45,14 @@ export type AnalyticsWorkspace = {
     rmse: number | null;
     wape: number | null;
     available: boolean;
-    reason: string;
+    reason: string | null;
+    evaluation_count: number;
+    evaluation_days: number;
+    horizon_days: number;
+    model: string;
+    skipped_incomplete_windows: number;
+    skipped_insufficient_history: number;
+    synthetic_data: boolean | null;
   };
   supply_demand_series: Array<{
     day: number;

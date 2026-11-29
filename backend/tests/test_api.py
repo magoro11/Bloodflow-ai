@@ -228,8 +228,18 @@ def test_analytics_workspace_aggregates_seeded_data_and_enforces_facility_scope(
     assert len(workspace["forecast_series"]) == 44
     assert len(workspace["blood_group_distribution"]) == 8
     assert len(workspace["component_distribution"]) == 4
-    assert workspace["forecast_quality"]["mae"] is None
-    assert workspace["forecast_quality"]["available"] is False
+    quality = workspace["forecast_quality"]
+    assert quality["available"] is True
+    assert isinstance(quality["mae"], (int, float))
+    assert isinstance(quality["rmse"], (int, float))
+    assert quality["wape"] is None or isinstance(quality["wape"], (int, float))
+    assert quality["evaluation_count"] > 0
+    assert quality["evaluation_days"] == 30
+    assert quality["horizon_days"] == 14
+    assert quality["model"] == "trailing_28_day_daily_average"
+    assert isinstance(quality["synthetic_data"], bool)
+    assert quality["skipped_incomplete_windows"] >= 0
+    assert quality["skipped_insufficient_history"] >= 0
     assert "not a model confidence interval" in workspace["forecast_interval_method"]
 
     forbidden = client.get(

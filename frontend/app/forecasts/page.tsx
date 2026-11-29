@@ -157,11 +157,48 @@ export default function ForecastsPage() {
           </article>
 
           <article className="card forecast-accuracy-card">
-            <div className="card-heading"><div><h2 className="card-title">Model evaluation</h2><p className="card-subtitle">No validated comparison available</p></div><Info size={16} /></div>
-            <div className="forecast-evaluation-values">
-              <span><b>MAE</b><strong>N/A</strong></span><span><b>RMSE</b><strong>N/A</strong></span><span><b>WAPE</b><strong>N/A</strong></span>
+            <div className="card-heading">
+              <div>
+                <h2 className="card-title">Model evaluation</h2>
+                <p className="card-subtitle">
+                  {workspace?.forecast_quality.available
+                    ? "Rolling-origin historical backtest"
+                    : "Evaluation unavailable"}
+                </p>
+              </div>
+              <Info size={16} />
             </div>
-            <p>{workspace?.forecast_quality.reason ?? "Historical predictions are not stored, so error metrics cannot be calculated."}</p>
+            <div className="forecast-evaluation-values">
+              <span>
+                <b>MAE</b>
+                <strong>{workspace?.forecast_quality.mae == null ? "N/A" : workspace.forecast_quality.mae.toFixed(2)}</strong>
+              </span>
+              <span>
+                <b>RMSE</b>
+                <strong>{workspace?.forecast_quality.rmse == null ? "N/A" : workspace.forecast_quality.rmse.toFixed(2)}</strong>
+              </span>
+              <span>
+                <b>WAPE</b>
+                <strong>{workspace?.forecast_quality.wape == null ? "N/A" : `${workspace.forecast_quality.wape.toFixed(2)}%`}</strong>
+              </span>
+            </div>
+            {workspace?.forecast_quality.available ? (
+              <>
+                <p>
+                  Evaluated over {workspace.forecast_quality.evaluation_days} historical days,
+                  with {workspace.forecast_quality.evaluation_count} valid windows and a
+                  {` ${workspace.forecast_quality.horizon_days}-day forecast horizon`}.
+                </p>
+                <p>
+                  Model: {workspace.forecast_quality.model.replaceAll("_", " ")}.
+                </p>
+                {workspace.forecast_quality.synthetic_data === true && (
+                  <p>These results use synthetic data and are illustrative, not clinical validation.</p>
+                )}
+              </>
+            ) : (
+              <p>{workspace?.forecast_quality.reason ?? "Loading forecast evaluation status."}</p>
+            )}
           </article>
         </div>
       </section>
