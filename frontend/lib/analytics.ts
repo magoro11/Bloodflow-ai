@@ -123,10 +123,10 @@ export function analyticsWorkspacePath(filters: AnalyticsFilters): string {
 
 export function dateDaysAgo(days: number, from = new Date()): string {
   const date = new Date(from);
-  date.setDate(date.getDate() - days);
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
+  date.setUTCDate(date.getUTCDate() - days);
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${date.getUTCFullYear()}-${month}-${day}`;
 }
 
 export function formatComponent(value: string): string {

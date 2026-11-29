@@ -1625,6 +1625,9 @@ def test_unit_history_includes_cold_chain_audit_and_temperature_event(client):
     assert response.status_code == 200
     events = response.json()
 
+    timestamps = [event["timestamp"] for event in events]
+    assert timestamps == sorted(timestamps)
+
     audit = next(event for event in events if event["action"] == "cold_chain_breach_reported")
     temperature = next(event for event in events if event["event_type"] == "temperature")
 
