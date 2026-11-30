@@ -31,8 +31,8 @@ def create_user(
     user: User = Depends(require_roles(*USER_ADMIN_ROLES)),
 ):
     if user.role == "facility_administrator":
-        if payload.role == "network_administrator":
-            raise HTTPException(status_code=403, detail="Only network administrators can create network administrators")
+        if payload.role in ("network_administrator", "facility_administrator"):
+            raise HTTPException(status_code=403, detail="Only network administrators can create administrator accounts")
         accessible_facility_id(user, payload.facility_id)
 
     if payload.facility_id and db.get(Facility, payload.facility_id) is None:
@@ -70,8 +70,8 @@ def update_user(
     if user.role == "facility_administrator":
         if target.facility_id != user.facility_id:
             raise HTTPException(status_code=404, detail="User not found")
-        if payload.role == "network_administrator":
-            raise HTTPException(status_code=403, detail="Only network administrators can assign the network administrator role")
+        if payload.role in ("network_administrator", "facility_administrator"):
+            raise HTTPException(status_code=403, detail="Only network administrators can assign administrator roles")
         accessible_facility_id(user, payload.facility_id)
 
     if target.id == user.id and (target.role != payload.role or target.facility_id != payload.facility_id):

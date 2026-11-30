@@ -157,6 +157,32 @@ def test_network_admin_assigns_facility_roles_and_facility_admin_is_scoped(clien
         },
     )
     assert local_user.status_code == 201, local_user.text
+    create_facility_admin = client.post(
+        "/api/users",
+        headers=facility_admin_headers,
+        json={
+            "email": "second.facility.admin@example.com",
+            "password": "AnotherAdminPass!2026",
+            "role": "facility_administrator",
+            "facility_id": nairobi_id,
+        },
+    )
+    assert create_facility_admin.status_code == 403
+
+    promote_user = client.patch(
+        f"/api/users/{local_user.json()['id']}",
+        headers=facility_admin_headers,
+        json={"role": "facility_administrator", "facility_id": nairobi_id},
+    )
+    assert promote_user.status_code == 403
+
+    users_after_attempt = client.get("/api/users", headers=facility_admin_headers)
+    assert users_after_attempt.status_code == 200
+    analyst = next(
+        item for item in users_after_attempt.json()
+        if item["email"] == "nairobi.analyst@example.com"
+    )
+    assert analyst["role"] == "read_only_analyst"
 
 
 def test_network_admin_can_assign_an_unassigned_user_to_a_facility(client):
