@@ -33,9 +33,13 @@ const components = [
   { value: "plasma", label: "Plasma" },
 ];
 
-const managerRoles = ["blood_bank_manager", "network_administrator"];
 const recommendationRoles = [
-  ...managerRoles,
+  "network_administrator",
+  "blood_bank_manager",
+  "hospital_inventory_officer",
+];
+const transferMovementRoles = [
+  "blood_bank_manager",
   "hospital_inventory_officer",
 ];
 
@@ -68,7 +72,6 @@ export default function TransfersPage() {
 
   const isNetworkAdmin = user?.role === "network_administrator";
   const canRecommend = recommendationRoles.includes(user?.role ?? "");
-  const canManage = managerRoles.includes(user?.role ?? "");
 
   const facilityNames = useMemo(
     () => new Map(facilities.map((facility) => [facility.id, facility.name])),
@@ -201,8 +204,16 @@ export default function TransfersPage() {
     }
   }
 
-  async function updateTransfer(transfer: Transfer, action: "approve" | "complete") {
-    const actionLabel = action === "approve" ? "approve and reserve stock for" : "record completion of";
+  async function updateTransfer(
+    transfer: Transfer,
+    action: "approve" | "dispatch" | "receive",
+  ) {
+    const actionLabels = {
+      approve: "approve and reserve stock for",
+      dispatch: "record dispatch of",
+      receive: "confirm receipt of",
+    };
+    const actionLabel = actionLabels[action];
 
     if (!window.confirm(`Are you sure you want to ${actionLabel} this transfer?`)) {
       return;
@@ -217,11 +228,12 @@ export default function TransfersPage() {
         method: "POST",
       });
 
-      setFormMessage(
-        action === "approve"
-          ? "Transfer approved. The backend has reserved eligible stock."
-          : "Transfer completion recorded.",
-      );
+      const successMessages = {
+        approve: "Transfer approved. Eligible stock has been reserved.",
+        dispatch: "Dispatch recorded. Stock remains linked to the transfer in transit.",
+        receive: "Receipt confirmed. Stock has been assigned to the destination facility.",
+      };
+      setFormMessage(successMessages[action]);
       await loadData();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : `Could not ${action} this transfer.`);
@@ -296,9 +308,10 @@ export default function TransfersPage() {
           <span>i</span>
           <div>
             <strong>Recommendations do not move blood units.</strong>{" "}
-            Approval rechecks and reserves eligible stock. Completion is a separate,
-            human-recorded action. Confirm compatibility, handling and logistics with
-            qualified personnel before any physical movement.
+            The source manager approves and reserves eligible stock. Authorized source
+            staff record dispatch, then authorized destination staff confirm receipt.
+            Confirm compatibility, handling and logistics with qualified personnel
+            before any physical movement.
           </div>
         </div>
 
@@ -466,37 +479,72 @@ export default function TransfersPage() {
                     <td>{transfer.reason || "—"}</td>
                     <td>
                       <div className="toolbar">
-                        {canManage && transfer.status === "recommended" && (
-                          <button
-                            className="button primary"
-                            disabled={busyTransferId === transfer.id}
-                            onClick={() => void updateTransfer(transfer, "approve")}
-                            type="button"
-                          >
-                            {busyTransferId === transfer.id ? "Working..." : "Approve"}
-                          </button>
-                        )}
-                        {canManage && transfer.status === "recommended" && (
-                          <button
-                            className="button"
-                            disabled={busyTransferId === transfer.id}
-                            onClick={() => void rejectTransfer(transfer)}
-                            type="button"
-                          >
-                            Reject
-                          </button>
-                        )}
-                        {canManage && transfer.status === "approved" && (
-                          <button
-                            className="button"
-                            disabled={busyTransferId === transfer.id}
-                            onClick={() => void updateTransfer(transfer, "complete")}
-                            type="button"
-                          >
-                            {busyTransferId === transfer.id ? "Working..." : "Record completion"}
-                          </button>
-                        )}
-                        {(!canManage || !["recommended", "approved"].includes(transfer.status)) && (
+                        {user?.role === "blood_bank_manager" &&
+                          user.facility_id === transfer.source_facility_id &&
+                          transfer.status === "recommended" && (
+                            <>
+                              <button
+                                className="button primary"
+                                disabled={busyTransferId === transfer.id}
+                                onClick={() => void updateTransfer(transfer, "approve")}
+                                type="button"
+                              >
+                                {busyTransferId === transfer.id ? "Working..." : "Approve"}
+                              </button>
+                              <button
+                                className="button"
+                                disabled={busyTransferId === transfer.id}
+                                onClick={() => void rejectTransfer(transfer)}
+                                type="button"
+                              >
+                                Reject
+                              </button>
+                            </>
+                          )}
+
+                        {transferMovementRoles.includes(user?.role ?? "") &&
+                          user?.facility_id === transfer.source_facility_id &&
+                          transfer.status === "approved" && (
+                            <button
+                              className="button primary"
+                              disabled={busyTransferId === transfer.id}
+                              onClick={() => void updateTransfer(transfer, "dispatch")}
+                              type="button"
+                            >
+                              {busyTransferId === transfer.id ? "Working..." : "Record dispatch"}
+                            </button>
+                          )}
+
+                        {transferMovementRoles.includes(user?.role ?? "") &&
+                          user?.facility_id === transfer.destination_facility_id &&
+                          transfer.status === "dispatched" && (
+                            <button
+                              className="button primary"
+                              disabled={busyTransferId === transfer.id}
+                              onClick={() => void updateTransfer(transfer, "receive")}
+                              type="button"
+                            >
+                              {busyTransferId === transfer.id ? "Working..." : "Confirm receipt"}
+                            </button>
+                          )}
+
+                        {!(
+                          (
+                            user?.role === "blood_bank_manager" &&
+                            user.facility_id === transfer.source_facility_id &&
+                            transfer.status === "recommended"
+                          ) ||
+                          (
+                            transferMovementRoles.includes(user?.role ?? "") &&
+                            user?.facility_id === transfer.source_facility_id &&
+                            transfer.status === "approved"
+                          ) ||
+                          (
+                            transferMovementRoles.includes(user?.role ?? "") &&
+                            user?.facility_id === transfer.destination_facility_id &&
+                            transfer.status === "dispatched"
+                          )
+                        ) && (
                           <span style={{ color: "#8292a8" }}>No action</span>
                         )}
                       </div>

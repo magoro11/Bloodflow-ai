@@ -4,13 +4,19 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.security import require_roles
+from app.core.security import accessible_facility_id, require_roles
 from app.database import get_db
 from app.models import AuditLog, BloodUnit, Facility, TemperatureEvent, User
 from app.schemas import BloodGroup, Component, UnitHistoryEvent, UnitIn, UnitOut
 
 router = APIRouter(prefix="/api/inventory", tags=["inventory"])
-ACCESS_ROLES = ("network_administrator", "blood_bank_manager", "hospital_inventory_officer", "read_only_analyst")
+ACCESS_ROLES = (
+    "network_administrator",
+    "facility_administrator",
+    "blood_bank_manager",
+    "hospital_inventory_officer",
+    "read_only_analyst",
+)
 
 
 @router.get("/units", response_model=list[UnitOut])
@@ -24,12 +30,7 @@ def list_units(
     user: User = Depends(require_roles(*ACCESS_ROLES)),
 ):
     query = select(BloodUnit).order_by(BloodUnit.expiry_date).limit(limit).offset(offset)
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
-        if not user.facility_id:
-            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
-        if facility_id and facility_id != user.facility_id:
-            raise HTTPException(status_code=403, detail="Cannot access another facility's inventory")
-        facility_id = user.facility_id
+    facility_id = accessible_facility_id(user, facility_id)
     if facility_id:
         query = query.where(BloodUnit.facility_id == facility_id)
     if blood_group:
@@ -45,11 +46,8 @@ def create_unit(
     db: Session = Depends(get_db),
     user: User = Depends(require_roles("network_administrator", "blood_bank_manager", "hospital_inventory_officer")),
 ):
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
-        if not user.facility_id:
-            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
-        if payload.facility_id != user.facility_id:
-            raise HTTPException(status_code=403, detail="Cannot add inventory to another facility")
+    if user.role != "network_administrator":
+        accessible_facility_id(user, payload.facility_id)
     if db.get(Facility, payload.facility_id) is None:
         raise HTTPException(status_code=404, detail="Facility not found")
     unit = BloodUnit(**payload.model_dump())
@@ -83,11 +81,7 @@ def unit_history(
     if unit is None:
         raise HTTPException(status_code=404, detail="Inventory unit not found")
 
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
-        if not user.facility_id:
-            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
-        if unit.facility_id != user.facility_id:
-            raise HTTPException(status_code=403, detail="Cannot access another facility's unit history")
+    accessible_facility_id(user, unit.facility_id)
 
     events = []
 
@@ -147,11 +141,10 @@ def inventory_summary(
         BloodUnit.expiry_date >= date.today(),
     )
     facility_query = select(func.count(Facility.id))
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
-        if not user.facility_id:
-            raise HTTPException(status_code=403, detail="User is not assigned to a facility")
-        query = query.where(BloodUnit.facility_id == user.facility_id)
-        facility_query = facility_query.where(Facility.id == user.facility_id)
+    facility_id = accessible_facility_id(user)
+    if facility_id:
+        query = query.where(BloodUnit.facility_id == facility_id)
+        facility_query = facility_query.where(Facility.id == facility_id)
     return {
         "eligible_units": db.scalar(query) or 0,
         "facility_count": db.scalar(facility_query) or 0,

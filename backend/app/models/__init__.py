@@ -86,8 +86,8 @@ class TransferRequest(Base):
             "blood_group",
             "component",
             unique=True,
-            postgresql_where=text("status IN ('recommended', 'approved')"),
-            sqlite_where=text("status IN ('recommended', 'approved')"),
+            postgresql_where=text("status IN ('recommended', 'approved', 'dispatched')"),
+            sqlite_where=text("status IN ('recommended', 'approved', 'dispatched')"),
         ),
     )
 
@@ -101,6 +101,10 @@ class TransferRequest(Base):
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
     approved_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    dispatched_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 

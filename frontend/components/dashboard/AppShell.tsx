@@ -18,6 +18,7 @@ import {
   ShieldAlert,
   Sparkles,
   Truck,
+  Users,
   X,
 } from "lucide-react";
 
@@ -30,6 +31,7 @@ const navigation = [
   { label: "Transfers", href: "/transfers", icon: Truck },
   { label: "Cold chain", href: "/cold-chain", icon: Droplets },
   { label: "Analytics", href: "/analytics", icon: Activity },
+  { label: "User management", href: "/users", icon: Users },
 ];
 
 export type AppFacility = { id: string; name: string; county: string };
@@ -65,10 +67,16 @@ export function AppShell({
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const availableNavigation = useMemo(
+    () => navigation.filter((item) =>
+      item.href !== "/users" || ["network_administrator", "facility_administrator"].includes(user.role),
+    ),
+    [user.role],
+  );
   const filteredNavigation = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return needle ? navigation.filter((item) => item.label.toLowerCase().includes(needle)) : navigation;
-  }, [search]);
+    return needle ? availableNavigation.filter((item) => item.label.toLowerCase().includes(needle)) : availableNavigation;
+  }, [availableNavigation, search]);
 
   function signOut() {
     window.localStorage.removeItem("bloodflow_token");
@@ -92,7 +100,7 @@ export function AppShell({
         </Link>
         <div className="app-sidebar-label">Workspace</div>
         <nav aria-label="Main navigation" className="app-nav">
-          {navigation.map(({ label, href, icon: Icon }) => (
+          {availableNavigation.map(({ label, href, icon: Icon }) => (
             <Link
               aria-current={activeHref === href ? "page" : undefined}
               className={`app-nav-link ${activeHref === href ? "active" : ""}`}

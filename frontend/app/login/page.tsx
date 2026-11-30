@@ -1,11 +1,25 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { API_URL } from "@/lib/api";
 
 type AuthMode = "login" | "register";
+type FacilityOption = { id: string; name: string; county: string };
+
+function isFacilityOption(value: unknown): value is FacilityOption {
+  return Boolean(
+    value &&
+    typeof value === "object" &&
+    "id" in value &&
+    typeof value.id === "string" &&
+    "name" in value &&
+    typeof value.name === "string" &&
+    "county" in value &&
+    typeof value.county === "string",
+  );
+}
 
 function responseMessage(body: unknown, fallback: string): string {
   if (!body || typeof body !== "object" || !("detail" in body)) return fallback;
@@ -28,10 +42,38 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [facilityId, setFacilityId] = useState("");
+  const [facilities, setFacilities] = useState<FacilityOption[]>([]);
+  const [loadingFacilities, setLoadingFacilities] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (mode !== "register") return;
+    let active = true;
+    setLoadingFacilities(true);
+    async function loadFacilities() {
+      try {
+        const response = await fetch(`${API_URL}/api/facilities/public`, { cache: "no-store" });
+        const body: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(responseMessage(body, "Unable to load facilities. Please try again."));
+        }
+        if (!Array.isArray(body)) throw new Error("The facility list response was invalid.");
+        const options = body.filter(isFacilityOption);
+        if (!options.length) throw new Error("No facilities are available for registration.");
+        if (active) setFacilities(options);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : "Unable to load facilities.");
+      } finally {
+        if (active) setLoadingFacilities(false);
+      }
+    }
+    void loadFacilities();
+    return () => { active = false; };
+  }, [mode]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -46,7 +88,11 @@ export default function LoginPage() {
       const response = await fetch(`${API_URL}/api/auth/${mode === "register" ? "register" : "login"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({
+          email,
+          password,
+          ...(mode === "register" ? { facility_id: facilityId } : {}),
+        }),
       });
       const body: unknown = await response.json().catch(() => null);
       if (!response.ok) {
@@ -63,7 +109,7 @@ export default function LoginPage() {
         setPassword("");
         setConfirmPassword("");
         setMode("login");
-        setNotice("Account created. Sign in to continue. Self-registered accounts have read-only analyst access.");
+        setNotice("Account created. Sign in to continue. Self-registered accounts have read-only access at the selected facility.");
         return;
       }
 
@@ -121,7 +167,7 @@ export default function LoginPage() {
             <p className="login-intro">
               {mode === "login"
                 ? "Sign in to your network workspace."
-                : "Register for read-only access to the simulated network."}
+                : "Register for read-only access to one facility in the simulated network."}
             </p>
 
             <label className="field">
@@ -137,6 +183,23 @@ export default function LoginPage() {
                 placeholder="you@organization.org"
               />
             </label>
+
+            {mode === "register" && (
+              <label className="field">
+                Assigned facility
+                <select
+                  required
+                  value={facilityId}
+                  onChange={(event) => setFacilityId(event.target.value)}
+                  disabled={loadingFacilities || facilities.length === 0}
+                >
+                  <option value="">{loadingFacilities ? "Loading facilities..." : "Select your facility"}</option>
+                  {facilities.map((facility) => (
+                    <option key={facility.id} value={facility.id}>{facility.name} · {facility.county}</option>
+                  ))}
+                </select>
+              </label>
+            )}
 
             <label className="field">
               Password
@@ -177,7 +240,7 @@ export default function LoginPage() {
                     placeholder="Re-enter your password"
                   />
                 </label>
-                <p className="login-hint">Use 12–128 characters. Operational roles must be assigned by an administrator.</p>
+                <p className="login-hint">Use 12–128 characters. Self-registered accounts are read-only and limited to the selected facility.</p>
               </>
             )}
 

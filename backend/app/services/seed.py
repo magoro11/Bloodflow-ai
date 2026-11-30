@@ -10,6 +10,26 @@ from app.models import BloodUnit, DemandHistory, Facility, User
 
 def seed_demo_data(db: Session) -> None:
     if db.scalar(select(func.count()).select_from(Facility)):
+        nairobi = db.scalar(select(Facility).where(Facility.name == "Nairobi Central Blood Centre"))
+        demo_analyst = db.scalar(select(User).where(User.email == "analyst@bloodflow.demo"))
+        changed = False
+        if nairobi and demo_analyst and demo_analyst.facility_id is None:
+            demo_analyst.facility_id = nairobi.id
+            changed = True
+        demo_admin = db.scalar(select(User.id).where(User.email == "admin@bloodflow.demo"))
+        facility_admin = db.scalar(select(User.id).where(User.email == "facilityadmin@bloodflow.demo"))
+        if nairobi and demo_admin and facility_admin is None:
+            db.add(
+                User(
+                    email="facilityadmin@bloodflow.demo",
+                    password_hash=hash_password("DemoFacilityAdmin!2026"),
+                    role="facility_administrator",
+                    facility_id=nairobi.id,
+                )
+            )
+            changed = True
+        if changed:
+            db.commit()
         return
     today = date.today()
     facilities = [
@@ -21,9 +41,10 @@ def seed_demo_data(db: Session) -> None:
     db.flush()
     demo_users = [
         ("admin@bloodflow.demo", "DemoAdmin!2026", "network_administrator", None),
+        ("facilityadmin@bloodflow.demo", "DemoFacilityAdmin!2026", "facility_administrator", facilities[0].id),
         ("manager@bloodflow.demo", "DemoManager!2026", "blood_bank_manager", facilities[0].id),
         ("officer@bloodflow.demo", "DemoOfficer!2026", "hospital_inventory_officer", facilities[0].id),
-        ("analyst@bloodflow.demo", "DemoAnalyst!2026", "read_only_analyst", None),
+        ("analyst@bloodflow.demo", "DemoAnalyst!2026", "read_only_analyst", facilities[0].id),
     ]
     db.add_all(
         User(email=email, password_hash=hash_password(password), role=role, facility_id=facility_id)

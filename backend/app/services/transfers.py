@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -42,7 +42,7 @@ def recommend_transfer(
             TransferRequest.destination_facility_id == destination.id,
             TransferRequest.blood_group == blood_group,
             TransferRequest.component == component,
-            TransferRequest.status.in_(("recommended", "approved")),
+            TransferRequest.status.in_(("recommended", "approved", "dispatched")),
         )
     )
     if existing:
@@ -73,6 +73,62 @@ def recommend_transfer(
     return transfer
 
 
+def _reserved_transfer_units(db: Session, transfer: TransferRequest) -> list[BloodUnit]:
+    return list(
+        db.scalars(
+            select(BloodUnit)
+            .where(BloodUnit.transfer_id == transfer.id)
+            .order_by(BloodUnit.expiry_date, BloodUnit.id)
+            .with_for_update()
+        )
+    )
+
+
+def _units_are_eligible(units: list[BloodUnit], transfer: TransferRequest) -> bool:
+    return (
+        len(units) == transfer.units
+        and all(
+            unit.facility_id == transfer.source_facility_id
+            and unit.reservation_status == "reserved"
+            and unit.screening_status == "released"
+            and unit.cold_chain_status == "normal"
+            and unit.expiry_date >= date.today()
+            for unit in units
+        )
+    )
+
+
+def _release_pre_dispatch_reservations(
+    db: Session,
+    transfer: TransferRequest,
+    user: User,
+    units: list[BloodUnit],
+    reason: str,
+) -> None:
+    for unit in units:
+        if unit.reservation_status == "reserved":
+            db.add(
+                AuditLog(
+                    user_id=user.id,
+                    action="unit_transfer_reservation_released",
+                    entity_id=unit.id,
+                    details=f"Reservation released because transfer {transfer.id} was blocked: {reason}",
+                )
+            )
+            unit.reservation_status = "available"
+            unit.transfer_id = None
+
+    transfer.status = "blocked"
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="transfer_blocked",
+            entity_id=transfer.id,
+            details=reason,
+        )
+    )
+
+
 def approve_transfer(db: Session, transfer: TransferRequest, user: User) -> TransferRequest:
     transfer = db.scalar(
         select(TransferRequest).where(TransferRequest.id == transfer.id).with_for_update()
@@ -81,16 +137,15 @@ def approve_transfer(db: Session, transfer: TransferRequest, user: User) -> Tran
         raise ValueError("Transfer no longer exists")
     if transfer.status != "recommended":
         raise ValueError("Only recommended transfers can be approved")
-    if user.role not in ("network_administrator", "blood_bank_manager"):
-        raise PermissionError("Only a network administrator or blood-bank manager can approve")
-    if user.role == "blood_bank_manager" and user.facility_id not in (
-        transfer.source_facility_id,
-        transfer.destination_facility_id,
-    ):
-        raise PermissionError("Manager must belong to the source or destination facility")
+    if user.role != "blood_bank_manager":
+        raise PermissionError("Only a source facility blood-bank manager can approve")
+    if user.facility_id != transfer.source_facility_id:
+        raise PermissionError("Only the source facility manager can approve stock release")
+
     source = db.get(Facility, transfer.source_facility_id)
     if source is None:
         raise ValueError("Source facility no longer exists")
+
     available = list(
         db.scalars(
             select(BloodUnit)
@@ -107,11 +162,21 @@ def approve_transfer(db: Session, transfer: TransferRequest, user: User) -> Tran
             .with_for_update()
         )
     )
-    source_forecast = moving_average_forecast(db, source.id, transfer.blood_group, transfer.component, 7)
+
+    source_forecast = moving_average_forecast(
+        db, source.id, transfer.blood_group, transfer.component, 7
+    )
     protected_stock = max(source.safety_stock, round(source_forecast["predicted_demand"]))
+
     if len(available) - transfer.units < protected_stock:
-        raise ValueError("Current eligible stock no longer covers forecast demand and configured safety stock")
-    for unit in available[: transfer.units]:
+        raise ValueError(
+            "Current eligible stock no longer covers forecast demand and configured safety stock"
+        )
+
+    if len(available) < transfer.units:
+        raise ValueError("Insufficient eligible stock for this transfer")
+
+    for unit in available[:transfer.units]:
         unit.reservation_status = "reserved"
         unit.transfer_id = transfer.id
         db.add(
@@ -119,19 +184,135 @@ def approve_transfer(db: Session, transfer: TransferRequest, user: User) -> Tran
                 user_id=user.id,
                 action="unit_reserved_for_transfer",
                 entity_id=unit.id,
-                details=f"Reserved for transfer {transfer.id}; human approval recorded",
+                details=f"Reserved for transfer {transfer.id}; source manager approval recorded",
             )
         )
+
     transfer.status = "approved"
     transfer.approved_by = user.id
+
     db.add(
         AuditLog(
             user_id=user.id,
             action="transfer_approved",
             entity_id=transfer.id,
-            details=f"Human-approved transfer of {transfer.units} units",
+            details=f"Source facility manager approved release of {transfer.units} units",
         )
     )
+
+    db.commit()
+    db.refresh(transfer)
+    return transfer
+
+
+def dispatch_transfer(db: Session, transfer: TransferRequest, user: User) -> TransferRequest:
+    transfer = db.scalar(
+        select(TransferRequest).where(TransferRequest.id == transfer.id).with_for_update()
+    )
+    if transfer is None:
+        raise ValueError("Transfer no longer exists")
+    if transfer.status != "approved":
+        raise ValueError("Only approved transfers can be dispatched")
+
+    if user.role not in ("blood_bank_manager", "hospital_inventory_officer"):
+        raise PermissionError("Only the source manager or inventory officer can dispatch")
+    if user.facility_id != transfer.source_facility_id:
+        raise PermissionError("Only the source facility can dispatch this transfer")
+
+    units = _reserved_transfer_units(db, transfer)
+    if not _units_are_eligible(units, transfer):
+        _release_pre_dispatch_reservations(
+            db,
+            transfer,
+            user,
+            units,
+            "Stock eligibility changed before dispatch; manual review required",
+        )
+        db.commit()
+        raise ValueError("Transfer blocked because reserved stock is no longer eligible")
+
+    transfer.status = "dispatched"
+    transfer.dispatched_by = user.id
+    transfer.dispatched_at = datetime.now(timezone.utc)
+
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="transfer_dispatched",
+            entity_id=transfer.id,
+            details=f"{len(units)} reserved units dispatched to destination facility",
+        )
+    )
+
+    db.commit()
+    db.refresh(transfer)
+    return transfer
+
+
+def receive_transfer(db: Session, transfer: TransferRequest, user: User) -> TransferRequest:
+    transfer = db.scalar(
+        select(TransferRequest).where(TransferRequest.id == transfer.id).with_for_update()
+    )
+    if transfer is None:
+        raise ValueError("Transfer no longer exists")
+    if transfer.status != "dispatched":
+        raise ValueError("Only dispatched transfers can be received")
+
+    if user.role not in ("blood_bank_manager", "hospital_inventory_officer"):
+        raise PermissionError("Only the destination manager or inventory officer can confirm receipt")
+    if user.facility_id != transfer.destination_facility_id:
+        raise PermissionError("Only the destination facility can confirm receipt")
+
+    units = _reserved_transfer_units(db, transfer)
+
+    if not _units_are_eligible(units, transfer):
+        transfer.status = "blocked"
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                action="transfer_blocked_after_dispatch",
+                entity_id=transfer.id,
+                details=(
+                    "Stock eligibility changed after dispatch. Reservations and transfer "
+                    "links were retained for manual review."
+                ),
+            )
+        )
+        db.commit()
+        raise ValueError(
+            "Transfer blocked after dispatch because stock eligibility changed; "
+            "reservations retained for manual review"
+        )
+
+    for unit in units:
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                action="unit_transfer_completed",
+                entity_id=unit.id,
+                details=(
+                    f"Transfer {transfer.id} received; moved from "
+                    f"{transfer.source_facility_id} to {transfer.destination_facility_id}"
+                ),
+            )
+        )
+        unit.facility_id = transfer.destination_facility_id
+        unit.reservation_status = "available"
+        unit.transfer_id = None
+
+    transfer.status = "completed"
+    transfer.received_by = user.id
+    transfer.received_at = datetime.now(timezone.utc)
+
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            action="transfer_received",
+            entity_id=transfer.id,
+            details=f"Destination facility confirmed receipt of {len(units)} units",
+        )
+    )
+
     db.commit()
     db.refresh(transfer)
     return transfer

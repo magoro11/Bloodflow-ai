@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import accessible_facility_id, get_current_user
 from app.database import get_db
 from app.models import BloodUnit, DemandHistory, Facility, TransferRequest, User
 from app.schemas import BloodGroup, Component
@@ -20,8 +20,9 @@ COMPONENTS: tuple[Component, ...] = ("whole_blood", "red_blood_cells", "platelet
 @router.get("/network")
 def network_summary(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     facility_query = select(Facility)
-    if user.role == "hospital_inventory_officer" and user.facility_id:
-        facility_query = facility_query.where(Facility.id == user.facility_id)
+    facility_id = accessible_facility_id(user)
+    if facility_id:
+        facility_query = facility_query.where(Facility.id == facility_id)
     facilities = list(db.scalars(facility_query))
     facility_ids = [facility.id for facility in facilities]
     stock_conditions = (
@@ -50,8 +51,14 @@ def network_summary(db: Session = Depends(get_db), user: User = Depends(get_curr
 @router.get("/preview")
 def public_analytics_preview(db: Session = Depends(get_db)):
     today = date.today()
-    facilities = list(db.scalars(select(Facility.id)))
-    facility_ids = [item for item in facilities]
+
+    # Public preview is restricted to explicitly simulated demo facilities.
+    facility_ids = list(
+        db.scalars(
+            select(Facility.id).where(Facility.simulated.is_(True))
+        )
+    )
+
     stock_conditions = (
         BloodUnit.facility_id.in_(facility_ids),
         BloodUnit.screening_status == "released",
@@ -59,57 +66,90 @@ def public_analytics_preview(db: Session = Depends(get_db)):
         BloodUnit.cold_chain_status == "normal",
         BloodUnit.expiry_date >= today,
     )
-    eligible_units = (
-        db.scalar(select(func.count(BloodUnit.id)).where(*stock_conditions)) or 0
-        if facility_ids
-        else 0
-    )
-    near_expiry_units = (
-        db.scalar(
-            select(func.count(BloodUnit.id)).where(
-                *stock_conditions,
-                BloodUnit.expiry_date <= today + timedelta(days=7),
-            )
+
+    eligible_units = 0
+    near_expiry_units = 0
+    group_counts: dict[str, int] = {}
+    daily_demand: dict[date, int] = {}
+    forecast_history_days = 0
+    active_transfer_recommendations = 0
+
+    if facility_ids:
+        eligible_units = (
+            db.scalar(
+                select(func.count(BloodUnit.id)).where(*stock_conditions)
+            ) or 0
         )
-        or 0
-        if facility_ids
-        else 0
-    )
-    group_rows = (
-        db.execute(
+
+        near_expiry_units = (
+            db.scalar(
+                select(func.count(BloodUnit.id)).where(
+                    *stock_conditions,
+                    BloodUnit.expiry_date <= today + timedelta(days=7),
+                )
+            ) or 0
+        )
+
+        group_rows = db.execute(
             select(BloodUnit.blood_group, func.count(BloodUnit.id))
             .where(*stock_conditions)
             .group_by(BloodUnit.blood_group)
         )
-        if facility_ids
-        else []
-    )
-    group_counts = {group: int(count) for group, count in group_rows}
-    start_date = today - timedelta(days=13)
-    demand_rows = db.execute(
-        select(DemandHistory.demand_date, func.sum(DemandHistory.units_requested))
-        .where(DemandHistory.demand_date.between(start_date, today))
-        .group_by(DemandHistory.demand_date)
-        .order_by(DemandHistory.demand_date)
-    )
-    daily_demand = {day: int(units or 0) for day, units in demand_rows}
+        group_counts = {
+            group: int(count)
+            for group, count in group_rows
+        }
+
+        start_date = today - timedelta(days=13)
+
+        demand_rows = db.execute(
+            select(
+                DemandHistory.demand_date,
+                func.sum(DemandHistory.units_requested),
+            )
+            .where(
+                DemandHistory.facility_id.in_(facility_ids),
+                DemandHistory.demand_date.between(start_date, today),
+            )
+            .group_by(DemandHistory.demand_date)
+            .order_by(DemandHistory.demand_date)
+        )
+        daily_demand = {
+            day: int(units or 0)
+            for day, units in demand_rows
+        }
+
+        forecast_history_days = (
+            db.scalar(
+                select(func.count(func.distinct(DemandHistory.demand_date)))
+                .where(
+                    DemandHistory.facility_id.in_(facility_ids),
+                    DemandHistory.demand_date >= today - timedelta(days=89),
+                    DemandHistory.demand_date <= today,
+                )
+            ) or 0
+        )
+
+        active_transfer_recommendations = (
+            db.scalar(
+                select(func.count(TransferRequest.id)).where(
+                    TransferRequest.source_facility_id.in_(facility_ids),
+                    TransferRequest.destination_facility_id.in_(facility_ids),
+                    TransferRequest.status.in_(
+                        ("recommended", "approved", "dispatched")
+                    ),
+                )
+            ) or 0
+        )
+
     return {
         "synthetic_data": True,
         "summary": {
             "facility_count": len(facility_ids),
             "eligible_units": eligible_units,
             "near_expiry_units": near_expiry_units,
-            "forecast_history_days": db.scalar(
-                select(func.count(func.distinct(DemandHistory.demand_date))).where(
-                    DemandHistory.demand_date >= today - timedelta(days=89),
-                    DemandHistory.demand_date <= today,
-                )
-            ) or 0,
-            "active_transfer_recommendations": db.scalar(
-                select(func.count(TransferRequest.id)).where(
-                    TransferRequest.status.in_(("recommended", "approved"))
-                )
-            ) or 0,
+            "forecast_history_days": forecast_history_days,
+            "active_transfer_recommendations": active_transfer_recommendations,
         },
         "blood_group_distribution": [
             {"blood_group": group, "eligible_units": group_counts.get(group, 0)}
@@ -118,7 +158,9 @@ def public_analytics_preview(db: Session = Depends(get_db)):
         "demand_series": [
             {
                 "date": (start_date + timedelta(days=offset)).isoformat(),
-                "actual_demand": daily_demand.get(start_date + timedelta(days=offset), 0),
+                "actual_demand": daily_demand.get(
+                    start_date + timedelta(days=offset), 0
+                ),
             }
             for offset in range(14)
         ],
@@ -149,14 +191,9 @@ def analytics_workspace(
     if horizon_days not in (7, 14, 30):
         raise HTTPException(status_code=422, detail="horizon_days must be 7, 14, or 30")
 
+    facility_id = accessible_facility_id(user, facility_id)
     facility_query = select(Facility)
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer"):
-        if not user.facility_id:
-            raise HTTPException(status_code=403, detail="User has no assigned facility")
-        if facility_id and facility_id != user.facility_id:
-            raise HTTPException(status_code=403, detail="Cannot access another facility's analytics")
-        facility_query = facility_query.where(Facility.id == user.facility_id)
-    elif facility_id:
+    if facility_id:
         facility_query = facility_query.where(Facility.id == facility_id)
     if county:
         facility_query = facility_query.where(Facility.county == county)
@@ -318,7 +355,7 @@ def analytics_workspace(
         for transfer in db.scalars(transfer_query)
         if start_date <= transfer.created_at.date() <= end_date
     ]
-    transfer_statuses = ("recommended", "approved", "completed", "blocked")
+    transfer_statuses = ("recommended", "approved", "dispatched", "completed", "blocked")
     transfer_counts = {key: 0 for key in transfer_statuses}
     facility_names = {item.id: item.name for item in facilities}
     for transfer in transfer_records:

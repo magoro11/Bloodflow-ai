@@ -225,7 +225,7 @@ export default function InventoryPage() {
 
   const pageCount = Math.max(1, Math.ceil(filteredUnits.length / pageSize));
   const visibleUnits = filteredUnits.slice((page - 1) * pageSize, page * pageSize);
-  const canRegister = user?.role !== "read_only_analyst" && facilities.length > 0;
+  const canRegister = ["network_administrator", "blood_bank_manager", "hospital_inventory_officer"].includes(user?.role ?? "") && facilities.length > 0;
 
   function updateFilter<T>(setter: (value: T) => void, value: T) {
     setter(value);

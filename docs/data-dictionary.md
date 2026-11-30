@@ -5,7 +5,7 @@ patient or donor identifiers.
 
 | Entity | Important fields | Meaning |
 |---|---|---|
-| `users` | `id`, `email`, `password_hash`, `role`, `facility_id` | UUID user, password hash, one of four operational roles, optional assigned facility |
+| `users` | `id`, `email`, `password_hash`, `role`, `facility_id` | UUID user and password hash; network administrators are network-wide, while facility administrators, managers, officers, and analysts require one assigned facility |
 | `facilities` | `id`, `name`, `county`, `facility_type`, `latitude`, `longitude`, `daily_demand`, `safety_stock`, `simulated` | Simulated facility metadata and locally configurable planning values |
 | `blood_units` | `facility_id`, `blood_group`, `component`, `collection_date`, `expiry_date`, `screening_status`, `reservation_status`, `cold_chain_status`, `transfer_id` | One unit-level record; eligible stock must be released, available, in date, and cold-chain normal |
 | `demand_history` | `facility_id`, `blood_group`, `component`, `demand_date`, `units_requested` | Simulated daily demand input to the baseline |

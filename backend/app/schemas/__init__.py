@@ -6,7 +6,13 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 BloodGroup = Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
 Component = Literal["whole_blood", "red_blood_cells", "platelets", "plasma"]
-Role = Literal["network_administrator", "blood_bank_manager", "hospital_inventory_officer", "read_only_analyst"]
+Role = Literal[
+    "network_administrator",
+    "facility_administrator",
+    "blood_bank_manager",
+    "hospital_inventory_officer",
+    "read_only_analyst",
+]
 
 
 class UserOut(BaseModel):
@@ -20,6 +26,35 @@ class UserOut(BaseModel):
 class RegisterIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=12, max_length=128)
+    facility_id: str
+
+
+class ManagedUserIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=12, max_length=128)
+    role: Role
+    facility_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_facility_assignment(self):
+        if self.role == "network_administrator" and self.facility_id is not None:
+            raise ValueError("Network administrators cannot be assigned to a single facility")
+        if self.role != "network_administrator" and self.facility_id is None:
+            raise ValueError("Facility-scoped roles require a facility assignment")
+        return self
+
+
+class ManagedUserUpdateIn(BaseModel):
+    role: Role
+    facility_id: str | None = None
+
+    @model_validator(mode="after")
+    def validate_facility_assignment(self):
+        if self.role == "network_administrator" and self.facility_id is not None:
+            raise ValueError("Network administrators cannot be assigned to a single facility")
+        if self.role != "network_administrator" and self.facility_id is None:
+            raise ValueError("Facility-scoped roles require a facility assignment")
+        return self
 
 
 class LoginIn(BaseModel):
@@ -46,6 +81,13 @@ class FacilityIn(BaseModel):
 class FacilityOut(FacilityIn):
     id: str
     simulated: bool
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FacilityChoiceOut(BaseModel):
+    id: str
+    name: str
+    county: str
     model_config = ConfigDict(from_attributes=True)
 
 
@@ -109,6 +151,12 @@ class TransferOut(BaseModel):
     units: int
     status: str
     reason: str
+    approved_by: str | None = None
+    dispatched_by: str | None = None
+    dispatched_at: datetime | None = None
+    received_by: str | None = None
+    received_at: datetime | None = None
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ForecastOut(BaseModel):

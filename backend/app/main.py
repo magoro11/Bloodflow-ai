@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import alerts, analytics, auth, facilities, forecasts, inventory, temperature_events, transfers
+from app.api import alerts, analytics, auth, facilities, forecasts, inventory, temperature_events, transfers, users
 from app.core.config import FRONTEND_ORIGINS
 from app import database
 from app.database import Base
@@ -34,6 +34,7 @@ def create_app(seed_demo_enabled: bool = True) -> FastAPI:
     )
     for route in (
         auth.router,
+        users.router,
         facilities.router,
         inventory.router,
         forecasts.router,

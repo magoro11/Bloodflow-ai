@@ -1,7 +1,7 @@
 from app.services.backtesting import backtest_moving_average
 
 from app.services.forecasting import moving_average_forecast
-from app.models import AuditLog, BloodUnit, DemandHistory, Facility, TransferRequest, User
+from app.models import AuditLog, BloodUnit, DemandHistory, Facility, TemperatureEvent, TransferRequest, User
 from datetime import date, timedelta
 from sqlalchemy import select
 import pytest
@@ -30,6 +30,20 @@ def login(client: TestClient, email="manager@bloodflow.demo", password="DemoMana
     response = client.post("/api/auth/login", json={"email": email, "password": password})
     assert response.status_code == 200
     return response.json()["access_token"]
+
+
+def facility_id_for_county(client: TestClient, county: str) -> str:
+    admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    response = client.get("/api/facilities", headers=headers)
+    assert response.status_code == 200, response.text
+
+    facility_id = next(
+        (item["id"] for item in response.json() if item["county"] == county),
+        None,
+    )
+    assert facility_id is not None, f"Missing seeded facility for county: {county}"
+    return facility_id
 
 def create_unassigned_user(email: str, role: str) -> str:
     password = "TestPassword!2026"
@@ -65,46 +79,112 @@ def test_local_frontend_origins_are_allowed(client):
     assert response.headers["access-control-allow-origin"] == "http://127.0.0.1:3000"
 
 
-def test_registration_cannot_assign_privileged_role(client):
+def test_public_registration_is_disabled(client):
     response = client.post(
         "/api/auth/register",
         json={
-            "email": "new.person@example.com",
+            "email": "public.signup@example.com",
             "password": "LongEnoughPassword!42",
-            "role": "network_administrator",
+            "facility_id": "any-facility",
         },
     )
-    assert response.status_code == 201
-    assert response.json()["role"] == "read_only_analyst"
+    assert response.status_code == 404
 
 
-def test_registered_account_can_sign_in_and_duplicate_email_is_rejected(client):
-    registration = client.post(
-        "/api/auth/register",
-        json={"email": "New.Person@example.com", "password": "LongEnoughPassword!42"},
-    )
-    assert registration.status_code == 201
-    assert registration.json()["email"] == "new.person@example.com"
-    assert registration.json()["role"] == "read_only_analyst"
+def test_network_admin_assigns_facility_roles_and_facility_admin_is_scoped(client):
+    admin_headers = {"Authorization": f"Bearer {login(client, 'admin@bloodflow.demo', 'DemoAdmin!2026')}"}
+    facilities = client.get("/api/facilities", headers=admin_headers).json()
+    nairobi_id = next(item["id"] for item in facilities if item["county"] == "Nairobi")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
-    duplicate = client.post(
-        "/api/auth/register",
-        json={"email": "NEW.PERSON@EXAMPLE.COM", "password": "LongEnoughPassword!42"},
+    created = client.post(
+        "/api/users",
+        headers=admin_headers,
+        json={
+            "email": "nairobi.facility.admin@example.com",
+            "password": "FacilityAdminPass!2026",
+            "role": "facility_administrator",
+            "facility_id": nairobi_id,
+        },
     )
-    assert duplicate.status_code == 409
+    assert created.status_code == 201, created.text
+    assert created.json()["facility_id"] == nairobi_id
 
-    signed_in = client.post(
-        "/api/auth/login",
-        json={"email": "NEW.PERSON@EXAMPLE.COM", "password": "LongEnoughPassword!42"},
+    facility_admin_token = login(
+        client,
+        "nairobi.facility.admin@example.com",
+        "FacilityAdminPass!2026",
     )
-    assert signed_in.status_code == 200
-    profile = client.get(
-        "/api/auth/me",
-        headers={"Authorization": f"Bearer {signed_in.json()['access_token']}"},
+    facility_admin_headers = {"Authorization": f"Bearer {facility_admin_token}"}
+    visible_facilities = client.get("/api/facilities", headers=facility_admin_headers)
+    assert visible_facilities.status_code == 200
+    assert [item["id"] for item in visible_facilities.json()] == [nairobi_id]
+
+    cross_facility_units = client.get(
+        "/api/inventory/units",
+        headers=facility_admin_headers,
+        params={"facility_id": kisumu_id},
     )
-    assert profile.status_code == 200
-    assert profile.json()["email"] == "new.person@example.com"
-    assert profile.json()["role"] == "read_only_analyst"
+    assert cross_facility_units.status_code == 403
+
+    cross_facility_workspace = client.get(
+        "/api/analytics/workspace",
+        headers=facility_admin_headers,
+        params={"facility_id": kisumu_id},
+    )
+    assert cross_facility_workspace.status_code == 403
+
+    cross_facility_user = client.post(
+        "/api/users",
+        headers=facility_admin_headers,
+        json={
+            "email": "kisumu.staff@example.com",
+            "password": "FacilityStaffPass!2026",
+            "role": "read_only_analyst",
+            "facility_id": kisumu_id,
+        },
+    )
+    assert cross_facility_user.status_code == 403
+
+    local_user = client.post(
+        "/api/users",
+        headers=facility_admin_headers,
+        json={
+            "email": "nairobi.analyst@example.com",
+            "password": "FacilityStaffPass!2026",
+            "role": "read_only_analyst",
+            "facility_id": nairobi_id,
+        },
+    )
+    assert local_user.status_code == 201, local_user.text
+
+
+def test_network_admin_can_assign_an_unassigned_user_to_a_facility(client):
+    password = create_unassigned_user("unassigned.analyst@example.com", "read_only_analyst")
+    admin_headers = {"Authorization": f"Bearer {login(client, 'admin@bloodflow.demo', 'DemoAdmin!2026')}"}
+    users = client.get("/api/users", headers=admin_headers)
+    assert users.status_code == 200
+    target = next(item for item in users.json() if item["email"] == "unassigned.analyst@example.com")
+    facility_id = next(
+        item["id"]
+        for item in client.get("/api/facilities", headers=admin_headers).json()
+        if item["county"] == "Kisumu"
+    )
+
+    updated = client.patch(
+        f"/api/users/{target['id']}",
+        headers=admin_headers,
+        json={"role": "read_only_analyst", "facility_id": facility_id},
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["facility_id"] == facility_id
+
+    analyst_token = login(client, "unassigned.analyst@example.com", password)
+    visible_facilities = client.get(
+        "/api/facilities",
+        headers={"Authorization": f"Bearer {analyst_token}"},
+    )
+    assert [item["id"] for item in visible_facilities.json()] == [facility_id]
 
 
 def test_only_eligible_units_count_and_cold_chain_breach_is_quarantined(client):
@@ -132,7 +212,7 @@ def test_transfer_requires_authorized_human_approval_and_reserves_units(client):
     manager_token = login(client)
     headers = {"Authorization": f"Bearer {manager_token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    destination_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    destination_id = facility_id_for_county(client, "Kisumu")
     recommendation = client.post(
         "/api/transfers/recommend",
         headers=headers,
@@ -164,11 +244,40 @@ def test_transfer_requires_authorized_human_approval_and_reserves_units(client):
         params={"blood_group": "O+", "component": "red_blood_cells", "limit": 100},
     ).json()
 
-    completed = client.post(f"/api/transfers/{transfer['id']}/complete", headers=headers)
-    assert completed.status_code == 200
+    # The source inventory officer may dispatch only after manager approval.
+    dispatched = client.post(
+        f"/api/transfers/{transfer['id']}/dispatch",
+        headers={"Authorization": f"Bearer {officer_token}"},
+    )
+    assert dispatched.status_code == 200
+    assert dispatched.json()["status"] == "dispatched"
 
+    # A destination-facility manager independently confirms receipt.
+    admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    destination_user = client.post(
+        "/api/users",
+        headers=admin_headers,
+        json={
+            "email": "kisumu.manager@example.com",
+            "password": "DestinationManager!2026",
+            "role": "blood_bank_manager",
+            "facility_id": destination_id,
+        },
+    )
+    assert destination_user.status_code == 201
 
-    assert completed.json()["status"] == "completed"
+    destination_token = login(
+        client,
+        "kisumu.manager@example.com",
+        "DestinationManager!2026",
+    )
+    received = client.post(
+        f"/api/transfers/{transfer['id']}/receive",
+        headers={"Authorization": f"Bearer {destination_token}"},
+    )
+    assert received.status_code == 200
+    assert received.json()["status"] == "completed"
     assert client.get("/api/analytics/network", headers=headers).json()["eligible_units"] > 0
 
 
@@ -177,7 +286,7 @@ def test_network_admin_can_choose_an_explicit_source_facility(client):
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
     source_id = next(item["id"] for item in facilities if item["county"] == "Nairobi")
-    destination_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    destination_id = facility_id_for_county(client, "Kisumu")
     response = client.post(
         "/api/transfers/recommend",
         headers=headers,
@@ -197,7 +306,7 @@ def test_analytics_workspace_aggregates_seeded_data_and_enforces_facility_scope(
     headers = {"Authorization": f"Bearer {login(client)}"}
     facilities = client.get("/api/facilities", headers=headers).json()
     nairobi_id = next(item["id"] for item in facilities if item["county"] == "Nairobi")
-    kisumu_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
     today = date.today()
     response = client.get(
         "/api/analytics/workspace",
@@ -264,6 +373,49 @@ def test_analytics_workspace_aggregates_seeded_data_and_enforces_facility_scope(
     assert future_range.status_code == 422
 
 
+def test_workspace_analytics_counts_dispatched_transfers(client):
+    headers = {"Authorization": f"Bearer {login(client)}"}
+    nairobi_id = facility_id_for_county(client, "Nairobi")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
+    today = date.today()
+
+    with database.SessionLocal() as db:
+        admin = db.scalar(
+            select(User).where(User.email == "admin@bloodflow.demo")
+        )
+        assert admin is not None
+
+        transfer = TransferRequest(
+            source_facility_id=nairobi_id,
+            destination_facility_id=kisumu_id,
+            blood_group="AB-",
+            component="plasma",
+            units=1,
+            status="dispatched",
+            reason="Analytics regression test",
+            created_by=admin.id,
+        )
+        db.add(transfer)
+        db.commit()
+
+    response = client.get(
+        "/api/analytics/workspace",
+        headers=headers,
+        params={
+            "date_from": (today - timedelta(days=29)).isoformat(),
+            "date_to": today.isoformat(),
+            "facility_id": nairobi_id,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    transfer_activity = {
+        item["status"]: item["count"]
+        for item in response.json()["transfer_activity"]
+    }
+    assert transfer_activity.get("dispatched") == 1
+
+
 def test_public_analytics_preview_contains_only_aggregated_demo_metrics(client):
     preview = client.get("/api/analytics/preview")
     assert preview.status_code == 200
@@ -275,11 +427,54 @@ def test_public_analytics_preview_contains_only_aggregated_demo_metrics(client):
     assert all("facility_id" not in point for point in data["demand_series"])
 
 
+def test_public_analytics_preview_excludes_non_simulated_facility_data(client):
+    before = client.get("/api/analytics/preview")
+    assert before.status_code == 200
+    baseline = before.json()
+
+    today = date.today()
+
+    with database.SessionLocal() as db:
+        real_facility = Facility(
+            name="Non-Simulated Test Facility",
+            county="Test County",
+            facility_type="hospital",
+            latitude=-1.2,
+            longitude=36.8,
+            simulated=False,
+        )
+        db.add(real_facility)
+        db.flush()
+
+        db.add(BloodUnit(
+            facility_id=real_facility.id,
+            blood_group="O+",
+            component="red_blood_cells",
+            collection_date=today - timedelta(days=10),
+            expiry_date=today + timedelta(days=30),
+            screening_status="released",
+            reservation_status="available",
+            cold_chain_status="normal",
+        ))
+        db.add(DemandHistory(
+            facility_id=real_facility.id,
+            blood_group="O+",
+            component="red_blood_cells",
+            demand_date=today,
+            units_requested=9999,
+        ))
+        db.commit()
+
+    after = client.get("/api/analytics/preview")
+    assert after.status_code == 200
+    assert after.json() == baseline
+
+
 def test_cold_chain_breach_blocks_approved_transfer_and_releases_other_reservations(client):
     token = login(client)
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    destination_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    destination_id = facility_id_for_county(client, "Kisumu")
     recommendation = client.post(
         "/api/transfers/recommend",
         headers=headers,
@@ -361,7 +556,7 @@ def test_forecast_validation_and_demo_shortage_alert(client):
     token = login(client)
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    kisumu_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
     response = client.get(
         "/api/forecasts",
         headers=headers,
@@ -694,11 +889,7 @@ def test_backtest_endpoint_rejects_cross_facility_access(client):
         headers=headers,
     ).json()
 
-    kisumu_id = next(
-        item["id"]
-        for item in facilities
-        if item["county"] == "Kisumu"
-    )
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     response = client.get(
         "/api/forecasts/backtest",
@@ -748,13 +939,12 @@ def test_facility_scoped_users_cannot_access_other_facilities(client):
     )
 
     assert visible_facilities.status_code == 200
-    assert len(visible_facilities.json()) == len(all_facilities)
 
     visible_facility_ids = {
         facility["id"] for facility in visible_facilities.json()
     }
-    assert own_facility_id in visible_facility_ids
-    assert other_facility_id in visible_facility_ids
+    assert visible_facility_ids == {own_facility_id}
+    assert other_facility_id not in visible_facility_ids
 
     forbidden_inventory = client.get(
         "/api/inventory/units",
@@ -1129,22 +1319,15 @@ def test_manager_cannot_recommend_transfer_from_another_facility(client):
     headers = {"Authorization": f"Bearer {token}"}
 
     facilities = client.get("/api/facilities", headers=headers).json()
-    other_facility_id = next(
-        facility["id"]
-        for facility in facilities
-        if facility["county"] == "Kisumu"
-    )
+    other_facility_id = facility_id_for_county(client, "Kisumu")
+    nakuru_id = facility_id_for_county(client, "Nakuru")
 
     response = client.post(
         "/api/transfers/recommend",
         headers=headers,
         json={
             "source_facility_id": other_facility_id,
-            "destination_facility_id": next(
-                facility["id"]
-                for facility in facilities
-                if facility["county"] == "Nakuru"
-            ),
+            "destination_facility_id": nakuru_id,
             "blood_group": "O+",
             "component": "red_blood_cells",
             "units": 2,
@@ -1164,7 +1347,7 @@ def test_unrelated_manager_cannot_approve_transfer(client):
 
     facilities = client.get("/api/facilities", headers=admin_headers).json()
     nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1221,7 +1404,7 @@ def test_transfer_visibility_is_limited_to_involved_facilities(client):
 
     facilities = client.get("/api/facilities", headers=admin_headers).json()
     nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1337,7 +1520,7 @@ def test_transfer_rejection_records_reason_and_preserves_inventory(client):
     token = login(client)
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     with database.SessionLocal() as db:
         before = [
@@ -1389,7 +1572,7 @@ def test_transfer_rejection_requires_a_valid_reason(client, reason):
     token = login(client)
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1416,7 +1599,7 @@ def test_approved_transfer_cannot_be_rejected(client):
     token = login(client)
     headers = {"Authorization": f"Bearer {token}"}
     facilities = client.get("/api/facilities", headers=headers).json()
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1455,7 +1638,7 @@ def test_unrelated_manager_cannot_reject_transfer(client):
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
     facilities = client.get("/api/facilities", headers=admin_headers).json()
     nairobi_id = next(f["id"] for f in facilities if f["county"] == "Nairobi")
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1503,7 +1686,7 @@ def test_transfer_approval_and_completion_create_audit_logs(client):
     headers = {"Authorization": f"Bearer {manager_token}"}
 
     facilities = client.get("/api/facilities", headers=headers).json()
-    kisumu_id = next(f["id"] for f in facilities if f["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
 
     recommendation = client.post(
         "/api/transfers/recommend",
@@ -1535,14 +1718,65 @@ def test_transfer_approval_and_completion_create_audit_logs(client):
     ]
     assert len(completed_unit_ids) == 2
 
-    completed = client.post(
-        f"/api/transfers/{transfer_id}/complete",
-        headers=headers,
+    # Dispatch is performed by an authorized source-facility officer.
+    officer_token = login(client, "officer@bloodflow.demo", "DemoOfficer!2026")
+    dispatched = client.post(
+        f"/api/transfers/{transfer_id}/dispatch",
+        headers={"Authorization": f"Bearer {officer_token}"},
     )
-    assert completed.status_code == 200
+    assert dispatched.status_code == 200
+    assert dispatched.json()["status"] == "dispatched"
 
+    # Create a manager assigned to the destination facility.
     admin_token = login(client, "admin@bloodflow.demo", "DemoAdmin!2026")
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    destination_user = client.post(
+        "/api/users",
+        headers=admin_headers,
+        json={
+            "email": "kisumu.audit.manager@example.com",
+            "password": "DestinationManager!2026",
+            "role": "blood_bank_manager",
+            "facility_id": kisumu_id,
+        },
+    )
+    assert destination_user.status_code == 201
+
+    destination_token = login(
+        client,
+        "kisumu.audit.manager@example.com",
+        "DestinationManager!2026",
+    )
+    # Destination staff must see temperature events for stock in transit.
+    with database.SessionLocal() as db:
+        transit_event = TemperatureEvent(
+            unit_id=completed_unit_ids[0],
+            temperature_c=5.0,
+            notes="Transit monitoring visibility regression test",
+            status="quarantined_review_required",
+            recorded_by=destination_user.json()["id"],
+        )
+        db.add(transit_event)
+        db.commit()
+        db.refresh(transit_event)
+        transit_event_id = transit_event.id
+
+    destination_headers = {"Authorization": f"Bearer {destination_token}"}
+    destination_events = client.get(
+        "/api/temperature-events",
+        headers=destination_headers,
+    )
+    assert destination_events.status_code == 200
+    assert any(
+        event["id"] == transit_event_id
+        for event in destination_events.json()
+    )
+    received = client.post(
+        f"/api/transfers/{transfer_id}/receive",
+        headers={"Authorization": f"Bearer {destination_token}"},
+    )
+    assert received.status_code == 200
+    assert received.json()["status"] == "completed"
 
     for unit_id in completed_unit_ids:
         history = client.get(
@@ -1564,7 +1798,7 @@ def test_transfer_approval_and_completion_create_audit_logs(client):
         }
 
     assert "transfer_approved" in actions
-    assert "transfer_completed" in actions
+    assert "transfer_received" in actions
 
 def test_new_inventory_unit_has_registration_history(client):
     token = login(client)
@@ -1646,7 +1880,7 @@ def test_unit_history_enforces_facility_scope_and_returns_404_for_unknown_unit(c
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
 
     facilities = client.get("/api/facilities", headers=admin_headers).json()
-    kisumu_id = next(item["id"] for item in facilities if item["county"] == "Kisumu")
+    kisumu_id = facility_id_for_county(client, "Kisumu")
     kisumu_units = client.get(
         "/api/inventory/units",
         headers=admin_headers,

@@ -46,6 +46,7 @@ facilities, 90 days of sample demand history, inventory, and demo users.
 | Role | Email | Password |
 |---|---|---|
 | Network administrator | `admin@bloodflow.demo` | `DemoAdmin!2026` |
+| Nairobi facility administrator | `facilityadmin@bloodflow.demo` | `DemoFacilityAdmin!2026` |
 | Blood-bank manager | `manager@bloodflow.demo` | `DemoManager!2026` |
 | Inventory officer | `officer@bloodflow.demo` | `DemoOfficer!2026` |
 | Read-only analyst | `analyst@bloodflow.demo` | `DemoAnalyst!2026` |
@@ -54,9 +55,11 @@ Use the manager account for the Nairobi-to-Kisumu transfer walkthrough. These
 credentials and the development JWT secret are for local demonstration only.
 Do not expose a seeded demo instance to the internet.
 
-You can create an account from the sign-in page with a 12–128 character
-password. Self-registered accounts receive read-only analyst access; ask an
-administrator for an operational role.
+Network administrators can assign users to roles and facilities from User
+management. Facility administrators can manage users only within their own
+facility. All non-network roles, including analysts, are limited to one
+assigned facility. Self-registered accounts receive read-only access to the
+facility selected during registration.
 
 ## Environment
 

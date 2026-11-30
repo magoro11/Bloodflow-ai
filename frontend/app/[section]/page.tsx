@@ -49,6 +49,10 @@ export default function SectionPage() {
       router.replace("/login");
       return;
     }
+    if (!Object.prototype.hasOwnProperty.call(titles, section)) {
+      return;
+    }
+
     setUser(storedUser);
     const paths: Record<string, string> = {
       inventory: "/api/inventory/units?limit=100",
@@ -63,7 +67,11 @@ export default function SectionPage() {
       setRows([{ environment: "Simulated demo", backend: "FastAPI", database: "SQLite local / PostgreSQL deployment", safety: "Human review required" }]);
       return;
     }
-    void api<unknown>(paths[section] ?? "/api/facilities")
+    const apiPath = paths[section];
+    if (!apiPath) {
+      return;
+    }
+    void api<unknown>(apiPath)
       .then((data) => {
         const list = Array.isArray(data) ? data : [data];
         setRows(list as Record<string, unknown>[]);

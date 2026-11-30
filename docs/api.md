@@ -8,10 +8,12 @@ structured 4xx responses.
 
 | Method | Path | Access |
 |---|---|---|
-| `POST` | `/api/auth/register` | Public; new accounts receive a read-only role pending administrator provisioning |
+| `POST` | `/api/auth/register` | Public; new accounts receive read-only access to the selected facility |
 | `POST` | `/api/auth/login` | Public |
 | `GET` | `/api/auth/me` | Authenticated |
-| `GET`, `POST` | `/api/facilities` | Authenticated; create is network-admin only |
+| `GET` | `/api/facilities/public` | Public facility choices for registration |
+| `GET`, `POST` | `/api/facilities` | Authenticated and facility-scoped; create is network-admin only |
+| `GET`, `POST`, `PATCH` | `/api/users` and `/api/users/{id}` | Network or facility administrator; facility administrators are restricted to their own facility |
 | `GET` | `/api/inventory/units` | Authenticated, supports facility/product and limit/offset filters |
 | `POST` | `/api/inventory/units` | Inventory officer, manager, or network admin |
 | `GET` | `/api/inventory/summary` | Authenticated |
@@ -29,6 +31,11 @@ structured 4xx responses.
 All forecast results and seeded records are labeled synthetic. Transfer
 recommendation and approval are distinct operations; there is no automated
 dispatch. CSV import and complete pagination metadata are not implemented.
+
+Network administrators have network-wide access. Facility administrators,
+managers, inventory officers, and analysts must be assigned to one facility;
+their API access is restricted to that facility. Facility administrators can
+create and reassign users only within their assigned facility.
 
 The analytics workspace reports a historical-variability band around its
 moving-average baseline; this is not a calibrated prediction interval.

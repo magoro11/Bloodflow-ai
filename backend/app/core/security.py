@@ -150,6 +150,16 @@ def get_current_user(
         raise unauthorized
 
 
+def accessible_facility_id(user: User, requested_facility_id: str | None = None) -> str | None:
+    if user.role == "network_administrator":
+        return requested_facility_id
+    if not user.facility_id:
+        raise HTTPException(status_code=403, detail="User is not assigned to a facility")
+    if requested_facility_id and requested_facility_id != user.facility_id:
+        raise HTTPException(status_code=403, detail="Cannot access another facility")
+    return user.facility_id
+
+
 
 def require_roles(*roles: str):
     def role_dependency(user: User = Depends(get_current_user)) -> User:

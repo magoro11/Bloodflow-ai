@@ -2,7 +2,7 @@ from app.services.backtesting import backtest_moving_average
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import accessible_facility_id, get_current_user
 from app.database import get_db
 from app.models import Facility, User
 from app.schemas import BloodGroup, Component, ForecastOut
@@ -20,8 +20,7 @@ def forecast(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role in ("blood_bank_manager", "hospital_inventory_officer") and user.facility_id != facility_id:
-        raise HTTPException(status_code=403, detail="Cannot access another facility's forecast")
+    accessible_facility_id(user, facility_id)
     if db.get(Facility, facility_id) is None:
         raise HTTPException(status_code=404, detail="Facility not found")
     return moving_average_forecast(db, facility_id, blood_group, component, horizon_days)
@@ -36,15 +35,7 @@ def forecast_backtest(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if (
-        user.role in ("blood_bank_manager", "hospital_inventory_officer")
-        and user.facility_id != facility_id
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Cannot access another facility's backtest",
-        )
-
+    accessible_facility_id(user, facility_id)
     if db.get(Facility, facility_id) is None:
         raise HTTPException(
             status_code=404,

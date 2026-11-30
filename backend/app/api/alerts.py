@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.security import get_current_user
+from app.core.security import accessible_facility_id, get_current_user
 from app.database import get_db
 from app.models import Facility, User
 from app.services.forecasting import moving_average_forecast
@@ -14,8 +14,9 @@ router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 @router.get("")
 def list_alerts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     facilities_query = select(Facility)
-    if user.role == "hospital_inventory_officer" and user.facility_id:
-        facilities_query = facilities_query.where(Facility.id == user.facility_id)
+    facility_id = accessible_facility_id(user)
+    if facility_id:
+        facilities_query = facilities_query.where(Facility.id == facility_id)
     facilities = list(db.scalars(facilities_query.order_by(Facility.name)))
     alerts = []
     for facility in facilities:
@@ -44,7 +45,7 @@ def list_alerts(db: Session = Depends(get_db), user: User = Depends(get_current_
     expiring_by_product = {}
     for unit in near_expiry(db, 7):
         facility = db.get(Facility, unit.facility_id)
-        if facility and (user.role != "hospital_inventory_officer" or facility.id == user.facility_id):
+        if facility and (facility_id is None or facility.id == facility_id):
             key = (facility.id, facility.name, unit.blood_group, unit.component)
             expiring_by_product.setdefault(key, []).append(unit)
     for (facility_id, facility_name, blood_group, component), units in expiring_by_product.items():
